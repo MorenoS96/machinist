@@ -188,3 +188,120 @@ func TestLoopSkippedStepsStaySkipped(t *testing.T) {
 		t.Fatalf("after = %+v", after)
 	}
 }
+
+func TestParseStepPath(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		loop      string
+		iteration int
+		child     string
+		ok        bool
+	}{
+		{"review-loop#2:check", "review-loop", 2, "check", true},
+		{"rev#1:approve-spec", "rev", 1, "approve-spec", true},
+		{"approve", "", 0, "", false},
+		{"rev#0:check", "", 0, "", false},
+		{"rev:x:check", "", 0, "", false},
+		{"rev#2:", "", 0, "", false},
+		{"#1:check", "", 0, "", false},
+		{"rev#2", "", 0, "", false},
+	} {
+		loop, iteration, child, ok := ParseStepPath(tc.name)
+		if loop != tc.loop || iteration != tc.iteration || child != tc.child || ok != tc.ok {
+			t.Errorf("ParseStepPath(%q) = (%q, %d, %q, %v)", tc.name, loop, iteration, child, ok)
+		}
+	}
+}
+
+func TestStepIndexResolvesLoopPaths(t *testing.T) {
+	steps := []Step{
+		{Name: "checkout", Run: "true"},
+		{Name: "rev", Loop: &LoopSpec{MaxIterations: 3, Steps: []Step{
+			{Name: "work", Run: "true"},
+			{Name: "approve", Gate: &Gate{}},
+		}}},
+		{Name: "publish", Run: "true"},
+	}
+	for name, want := range map[string]int{
+		"checkout":       0,
+		"rev":            1,
+		"rev#2:approve":  1,
+		"rev#3:work":     1,
+		"rev#4:work":     -1, // beyond max iterations
+		"rev#2:missing":  -1,
+		"missing#1:work": -1,
+		"missing":        -1,
+		"approve":        -1, // children are not top-level steps
+		"publish":        2,
+	} {
+		if got := StepIndex(steps, name); got != want {
+			t.Errorf("StepIndex(%q) = %d, want %d", name, got, want)
+		}
+	}
+}
+
+func TestLoopGatePausesAtStepPathAndResumesInSameIteration(t *testing.T) {
+	bare := initBareRemote(t)
+	request := func(workRun, prepRun, finishRun string) RunRequest {
+		return stepsRequest(
+			Step{Name: "checkout", Run: checkoutScript(bare)},
+			Step{Name: "prep", Run: prepRun},
+			loopStep("rev", 2, LoopExhaustContinue,
+				Step{Name: "work", Run: workRun},
+				Step{Name: "approve", Gate: &Gate{Message: "Go?"}},
+				Step{Name: "finish", Run: finishRun},
+			),
+		)
+	}
+	res1, _ := run(t, request(`printf 'work\n' > work.txt`, "true", `printf '{"verdict":"accepted"}' > "$MACHINIST_DIR/review.json"`))
+	if res1.State != StateWaiting || res1.GateStep != "rev#1:approve" {
+		t.Fatalf("res1 = %+v", res1)
+	}
+	if res1.Checkpoint == nil || res1.Checkpoint.FailedStep != "rev#1:approve" {
+		t.Fatalf("res1 checkpoint = %+v", res1.Checkpoint)
+	}
+	// Unexecuted loop children get no entry; the loop pauses at its gate.
+	want1 := []string{"checkout", "prep", "rev#1:work", "rev#1:approve"}
+	if got := strings.Join(stageNames(res1), ","); got != strings.Join(want1, ",") {
+		t.Fatalf("res1 stages = %s, want %s", got, strings.Join(want1, ","))
+	}
+	if res1.Stages[3].State != protocol.StageWaiting {
+		t.Fatalf("res1 stages = %+v", res1.Stages)
+	}
+
+	// Resume at the child after the gate, in the same iteration: earlier
+	// steps are skipped as resumed, the checkpoint is restored before the
+	// resumed child, and the loop ends when the break condition is met.
+	resumed := request(
+		`echo "work must be skipped" >&2; exit 99`,
+		`echo "prep must be skipped" >&2; exit 99`,
+		`grep -q "work" work.txt || exit 99; printf 'done\n' > "$MACHINIST_DIR/result.md"; printf '{"verdict":"accepted"}' > "$MACHINIST_DIR/review.json"`,
+	)
+	resumed.ResumeFromStep = "rev#1:finish"
+	resumed.Checkpoint = res1.Checkpoint
+	res2, _ := run(t, resumed)
+	if res2.State != StateSucceeded {
+		t.Fatalf("res2 = %+v", res2)
+	}
+	if res2.Report == nil || res2.Report.Summary != "done" {
+		t.Fatalf("res2.Report = %+v", res2.Report)
+	}
+	want2States := map[string]string{
+		"checkout":      string(StateSucceeded),
+		"prep":          protocol.StageSkipped,
+		"rev#1:work":    protocol.StageSkipped,
+		"rev#1:approve": protocol.StageSkipped,
+		"rev#1:finish":  string(StateSucceeded),
+	}
+	if len(res2.Stages) != len(want2States) {
+		t.Fatalf("res2 stages = %+v", res2.Stages)
+	}
+	for _, stage := range res2.Stages {
+		if stage.State != want2States[stage.Name] {
+			t.Fatalf("res2 stage %s state = %q, want %q", stage.Name, stage.State, want2States[stage.Name])
+		}
+		if stage.State == protocol.StageSkipped && stage.Name != "checkout" && stage.Outcome != protocol.StageOutcomeResumed {
+			t.Fatalf("res2 stage %s outcome = %q, want resumed", stage.Name, stage.Outcome)
+		}
+	}
+}

@@ -212,9 +212,13 @@ func RunSteps(ctx context.Context, request RunRequest, workspace Workspace, data
 	// stay skipped.
 	results := make([]protocol.StageResult, 0, len(request.Steps))
 	resumeIdx := -1
+	resumeIteration := 0
+	resumeChildIdx := -1
 	checkoutIdx := -1
 	if request.ResumeFromStep != "" {
-		resumeIdx = stepIndex(request.Steps, request.ResumeFromStep)
+		// A resume target is a bare step name or a loop step path
+		// (loopName#i:childName); a path resumes the loop at that point.
+		resumeIdx, resumeIteration, resumeChildIdx = resolveResumeStep(request.Steps, request.ResumeFromStep)
 		if resumeIdx < 0 {
 			_ = log.close()
 			return RunResult{State: StateFailed, Error: fmt.Sprintf("resume step %q is not in the preset", request.ResumeFromStep), Stages: results}
@@ -232,7 +236,9 @@ runSteps:
 			results = append(results, skippedStep(step, protocol.StageOutcomeResumed))
 			continue
 		}
-		if resumeIdx >= 0 && index == resumeIdx && !restored {
+		if resumeIdx >= 0 && index == resumeIdx && !restored && resumeIteration == 0 {
+			// A path resume restores its checkpoint inside the loop, before
+			// the resumed child, not at the loop step.
 			if restoreErr := restoreCheckpoint(ctx, workspace, request.Checkpoint, log); restoreErr != nil {
 				output.State = StateFailed
 				output.FailedStep = step.Name
@@ -275,7 +281,11 @@ runSteps:
 			continue
 		}
 		if step.IsLoop() {
-			loopOut := runLoopStep(ctx, request, step, index, workspace, dataDirectory, log, deadline)
+			var resume *loopResume
+			if index == resumeIdx && resumeIteration > 0 {
+				resume = &loopResume{iteration: resumeIteration, childIdx: resumeChildIdx, checkpoint: request.Checkpoint}
+			}
+			loopOut := runLoopStep(ctx, request, step, index, workspace, dataDirectory, log, deadline, resume)
 			results = append(results, loopOut.entries...)
 			output.Triggers = append(output.Triggers, loopOut.triggers...)
 			if loopOut.stopped {
@@ -332,7 +342,9 @@ runSteps:
 			break runSteps
 		}
 		results = append(results, entry)
-		if resumeIdx >= 0 && index == checkoutIdx && index < resumeIdx && !restored {
+		if resumeIdx >= 0 && index == checkoutIdx && index < resumeIdx && !restored && resumeIteration == 0 {
+			// A path resume restores its checkpoint inside the loop, before
+			// the resumed child.
 			if restoreErr := restoreCheckpoint(ctx, workspace, request.Checkpoint, log); restoreErr != nil {
 				output.State = StateFailed
 				output.FailedStep = request.Steps[resumeIdx].Name

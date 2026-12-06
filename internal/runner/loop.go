@@ -4,11 +4,74 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"strconv"
 	"strings"
 	"time"
 
 	"github.com/owainlewis/machinist/internal/protocol"
 )
+
+// ParseStepPath splits a step path — the display name of one executed loop
+// child instance, loopName#iteration:childName — into its parts. ok is false
+// for bare step names and for malformed paths. Step names cannot contain #
+// or :, so the split is unambiguous.
+func ParseStepPath(name string) (loop string, iteration int, child string, ok bool) {
+	loopName, rest, found := strings.Cut(name, "#")
+	if !found || loopName == "" {
+		return "", 0, "", false
+	}
+	iterationText, childName, found := strings.Cut(rest, ":")
+	if !found || childName == "" {
+		return "", 0, "", false
+	}
+	iteration, err := strconv.Atoi(iterationText)
+	if err != nil || iteration < 1 {
+		return "", 0, "", false
+	}
+	return loopName, iteration, childName, true
+}
+
+// StepIndex returns the index of the step named name in steps. A step path
+// loopName#i:childName resolves to the index of the loop step that contains
+// the child, so a resume target inside a loop points at its loop. A name
+// that matches no step returns -1.
+func StepIndex(steps []Step, name string) int {
+	if loopName, iteration, childName, ok := ParseStepPath(name); ok {
+		for index, step := range steps {
+			if step.Name != loopName || step.Loop == nil || iteration > step.Loop.MaxIterations {
+				continue
+			}
+			for _, child := range step.Loop.Steps {
+				if child.Name == childName {
+					return index
+				}
+			}
+		}
+		return -1
+	}
+	return stepIndex(steps, name)
+}
+
+// resolveResumeStep resolves a resume target — a bare step name or a loop
+// step path — to the top-level step's index and, for a path, the loop
+// iteration and child index to resume at. The iteration and child are zero
+// and -1 for bare names. index is -1 when the target is not in the preset.
+func resolveResumeStep(steps []Step, target string) (index, iteration, child int) {
+	if loopName, it, childName, ok := ParseStepPath(target); ok {
+		for i, step := range steps {
+			if step.Name != loopName || step.Loop == nil || it > step.Loop.MaxIterations {
+				continue
+			}
+			for k, childStep := range step.Loop.Steps {
+				if childStep.Name == childName {
+					return i, it, k
+				}
+			}
+		}
+		return -1, 0, -1
+	}
+	return stepIndex(steps, target), 0, -1
+}
 
 // loopOutcome is what one loop step's execution produced: the stage entries
 // of every executed child instance, and either a completed loop or the way
@@ -27,19 +90,43 @@ type loopOutcome struct {
 	errorText  string
 }
 
+// loopResume is where a resumed run re-enters a loop: the iteration and
+// child index to continue at, and the checkpoint to restore before it.
+type loopResume struct {
+	iteration  int
+	childIdx   int
+	checkpoint *protocol.Checkpoint
+}
+
 // runLoopStep runs a loop step's children in order, up to MaxIterations
 // times, and evaluates the break condition after each full iteration. Every
 // executed child instance gets a stage entry named by its step path
 // loopName#i:childName, which is also the name in the event log and the
-// checkpoint.
-func runLoopStep(ctx context.Context, request RunRequest, step Step, index int, workspace Workspace, dataDirectory string, log *eventLog, deadline time.Time) loopOutcome {
+// checkpoint. resume, when set, skips the children before the resume point
+// as resumed and restores the checkpoint before the resumed child.
+func runLoopStep(ctx context.Context, request RunRequest, step Step, index int, workspace Workspace, dataDirectory string, log *eventLog, deadline time.Time, resume *loopResume) loopOutcome {
 	out := loopOutcome{}
 	loop := step.Loop
+	restored := resume == nil
 	for iteration := 1; iteration <= loop.MaxIterations; iteration++ {
-		for _, child := range loop.Steps {
+		for childIdx, child := range loop.Steps {
 			// The step path is the instance's display name everywhere.
 			childStep := child
 			childStep.Name = fmt.Sprintf("%s#%d:%s", step.Name, iteration, child.Name)
+			if resume != nil && (iteration < resume.iteration || (iteration == resume.iteration && childIdx < resume.childIdx)) {
+				out.entries = append(out.entries, skippedStep(childStep, protocol.StageOutcomeResumed))
+				continue
+			}
+			if resume != nil && !restored && iteration == resume.iteration && childIdx == resume.childIdx {
+				if restoreErr := restoreCheckpoint(ctx, workspace, resume.checkpoint, log); restoreErr != nil {
+					out.stopped = true
+					out.state = StateFailed
+					out.failedStep = step.Name
+					out.errorText = fmt.Sprintf("restore checkpoint: %v", restoreErr)
+					return out
+				}
+				restored = true
+			}
 			switch {
 			case childStep.Gate != nil:
 				out.gate = pauseAtGate(ctx, request, childStep, workspace, log)

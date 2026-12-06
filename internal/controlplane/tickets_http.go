@@ -503,13 +503,10 @@ func presetStepsFrom(loaded *factory.Factory, name, harnessName, model string) [
 	return stepViews(loaded, preset.WithOverride(harnessName, model))
 }
 
+// presetStepIndex returns the index of the step named name, resolving a loop
+// step path (loopName#i:childName) to the index of the loop that contains it.
 func presetStepIndex(preset factory.Preset, name string) int {
-	for index, step := range preset.Steps {
-		if step.Name == name {
-			return index
-		}
-	}
-	return -1
+	return runner.StepIndex(preset.Steps, name)
 }
 
 func (s *Server) rerunTicketWithBody(w http.ResponseWriter, r *http.Request, id, tokenName string) (tickets.Ticket, bool) {
@@ -668,13 +665,22 @@ func (s *Server) approveGate(ctx context.Context, id, by, reason string) (ticket
 	if gateIdx < 0 {
 		return tickets.Ticket{}, fmt.Errorf("%w: gate step %q is no longer in pipeline %q; cancel this job instead", errGateUnresumable, gateStep, existing.Agent)
 	}
-	if preset.Steps[gateIdx].Gate == nil {
-		return tickets.Ticket{}, fmt.Errorf("%w: step %q in pipeline %q is no longer a gate; cancel this job instead", errGateUnresumable, gateStep, existing.Agent)
+	var nextStep string
+	if _, _, _, isPath := runner.ParseStepPath(gateStep); isPath {
+		// The gate is a loop child; the run resumes inside or after the loop.
+		nextStep, err = nextStepAfterLoopGate(preset, gateIdx, gateStep)
+		if err != nil {
+			return tickets.Ticket{}, err
+		}
+	} else {
+		if preset.Steps[gateIdx].Gate == nil {
+			return tickets.Ticket{}, fmt.Errorf("%w: step %q in pipeline %q is no longer a gate; cancel this job instead", errGateUnresumable, gateStep, existing.Agent)
+		}
+		if gateIdx+1 >= len(preset.Steps) {
+			return tickets.Ticket{}, fmt.Errorf("%w: gate step %q has no following step in pipeline %q; cancel this job instead", errGateUnresumable, gateStep, existing.Agent)
+		}
+		nextStep = preset.Steps[gateIdx+1].Name
 	}
-	if gateIdx+1 >= len(preset.Steps) {
-		return tickets.Ticket{}, fmt.Errorf("%w: gate step %q has no following step in pipeline %q; cancel this job instead", errGateUnresumable, gateStep, existing.Agent)
-	}
-	nextStep := preset.Steps[gateIdx+1].Name
 	ticket, err := s.store.ApproveGate(ctx, id, by, reason, nextStep)
 	if err != nil {
 		return tickets.Ticket{}, err
@@ -683,6 +689,38 @@ func (s *Server) approveGate(ctx context.Context, id, by, reason string) (ticket
 		s.engine.UnpinBefore(ticket.ID, ticket.UpdatedAt)
 	}
 	return ticket, nil
+}
+
+// nextStepAfterLoopGate is the step a run resumes at after a gate inside a
+// loop: the gate's next sibling, the first child of the next iteration when
+// the gate closes an iteration, or the first step after the loop when the
+// gate closes its last iteration.
+func nextStepAfterLoopGate(preset factory.Preset, gateIdx int, gateStep string) (string, error) {
+	loopName, iteration, childName, _ := runner.ParseStepPath(gateStep)
+	step := preset.Steps[gateIdx]
+	if step.Name != loopName || step.Loop == nil || iteration < 1 || iteration > step.Loop.MaxIterations {
+		return "", fmt.Errorf("%w: gate step %q is no longer in pipeline %q; cancel this job instead", errGateUnresumable, gateStep, preset.Name)
+	}
+	childIdx := -1
+	for index, child := range step.Loop.Steps {
+		if child.Name == childName {
+			childIdx = index
+			break
+		}
+	}
+	if childIdx < 0 || step.Loop.Steps[childIdx].Gate == nil {
+		return "", fmt.Errorf("%w: step %q in pipeline %q is no longer a gate; cancel this job instead", errGateUnresumable, gateStep, preset.Name)
+	}
+	if childIdx+1 < len(step.Loop.Steps) {
+		return fmt.Sprintf("%s#%d:%s", loopName, iteration, step.Loop.Steps[childIdx+1].Name), nil
+	}
+	if iteration < step.Loop.MaxIterations {
+		return fmt.Sprintf("%s#%d:%s", loopName, iteration+1, step.Loop.Steps[0].Name), nil
+	}
+	if gateIdx+1 >= len(preset.Steps) {
+		return "", fmt.Errorf("%w: gate step %q has no following step in pipeline %q; cancel this job instead", errGateUnresumable, gateStep, preset.Name)
+	}
+	return preset.Steps[gateIdx+1].Name, nil
 }
 
 func (s *Server) denyGate(ctx context.Context, id, by, reason string) (tickets.Ticket, error) {
