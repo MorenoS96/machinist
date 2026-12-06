@@ -450,3 +450,30 @@ test("stitchExecution only marks approved waiting runs as queued/pending while t
   assert.equal(cancelledAfterApproval.list[1].state, "approved");
   assert.equal(cancelledAfterApproval.list[2].state, "skipped");
 });
+
+test("the pipeline expands a loop step into its children's step paths with iteration metadata", () => {
+  const preset = [
+    { name: "checkout", agents: [] },
+    { name: "rev", agents: [], loop: { max_iterations: 5, steps: [{ name: "work" }, { name: "check" }] } },
+    { name: "publish", agents: [] },
+  ];
+  const ran = [
+    { name: "checkout", state: "succeeded" },
+    { name: "rev#1:work", state: "succeeded" },
+    { name: "rev#1:check", state: "succeeded" },
+    { name: "rev#2:work", state: "running" },
+  ];
+  const nodes = pipeline(preset, ran, "running");
+  assert.deepEqual(nodes.map(node => [node.name, node.state]), [
+    ["checkout", "succeeded"], ["rev#1:work", "succeeded"], ["rev#1:check", "succeeded"], ["rev#2:work", "running"], ["publish", "pending"],
+  ]);
+  assert.deepEqual(nodes[3].loop, { name: "rev", iteration: 2, max: 5, child: "work" });
+});
+
+test("the pipeline keeps an unreached loop as one pending node", () => {
+  const preset = [{ name: "checkout", agents: [] }, { name: "rev", agents: [], loop: { max_iterations: 2 } }];
+  assert.deepEqual(pipeline(preset, [{ name: "checkout", state: "succeeded" }], "running").map(node => [node.name, node.state]),
+    [["checkout", "succeeded"], ["rev", "pending"]]);
+  assert.deepEqual(pipeline(preset, [], "failed").map(node => [node.name, node.state]),
+    [["checkout", "skipped"], ["rev", "skipped"]]);
+});

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { applyStepEdits, copyStep, insertStep, moveStep, removeStepAt, rowsToVars, stepEditorState, stepKind, stepSummary, updateStep, varsToRows } from "./pipelines.js";
+import { applyStepEdits, copyStep, insertStep, moveStep, removeStepAt, rowsToVars, STEP_KINDS, stepEditorState, stepKind, stepSummary, updateStep, varsToRows } from "./pipelines.js";
 
 const steps = [
   { name: "checkout", run: "checkout.sh" },
@@ -58,11 +58,11 @@ test("varsToRows and rowsToVars round-trip, dropping empty keys", () => {
 test("stepEditorState reads every field, with gate and trigger as structured state", () => {
   assert.deepEqual(stepEditorState({ name: "work", run: "true", timeout: "30m", gate: { message: "Ship it?" } }), {
     name: "work", kind: "gate", before: "", after: "", run: "true", agent: "", harness: "", model: "",
-    timeout: "30m", idle_timeout: "", gate: { message: "Ship it?", timeout: "", details: "" }, trigger: null,
+    timeout: "30m", idle_timeout: "", gate: { message: "Ship it?", timeout: "", details: "" }, trigger: null, loop: null,
   });
   assert.deepEqual(stepEditorState({}), {
     name: "", kind: "shell", before: "", after: "", run: "", agent: "", harness: "", model: "",
-    timeout: "", idle_timeout: "", gate: null, trigger: null,
+    timeout: "", idle_timeout: "", gate: null, trigger: null, loop: null,
   });
   assert.deepEqual(stepEditorState({ name: "deploy", trigger: { preset: "release", vars: { env: "prod" } } }).trigger,
     { preset: "release", vars: [{ key: "env", value: "prod" }] });
@@ -112,4 +112,51 @@ test("copyStep detaches nested gate and trigger data", () => {
   const copied = copyStep(original);
   copied.gate.message = "changed";
   assert.equal(original.gate.message, "Ship it?");
+});
+const loopStep = {
+  name: "review-loop",
+  loop: {
+    max_iterations: 5,
+    break_when: { file: "review.json", key: "verdict", value: "accepted" },
+    on_exhaust: "fail",
+    steps: [{ name: "review", run: "review.sh" }, { name: "check", agent: "check" }],
+  },
+};
+
+test("stepKind and stepSummary classify a loop step", () => {
+  assert.equal(stepKind(loopStep), "loop");
+  assert.equal(stepSummary(loopStep), "up to 5 times");
+  assert.ok(STEP_KINDS.includes("loop"));
+});
+
+test("stepEditorState reads a loop step with its children as editor states", () => {
+  const state = stepEditorState(loopStep);
+  assert.equal(state.kind, "loop");
+  assert.equal(state.loop.max_iterations, "5");
+  assert.deepEqual(state.loop.break_when, { file: "review.json", key: "verdict", value: "accepted" });
+  assert.equal(state.loop.on_exhaust, "fail");
+  assert.deepEqual(state.loop.children.map(child => [child.name, child.kind, child.run, child.agent]),
+    [["review", "shell", "review.sh", ""], ["check", "agent", "", "check"]]);
+});
+
+test("applyStepEdits builds a loop step with numeric max_iterations and child steps", () => {
+  const edits = stepEditorState(loopStep);
+  edits.loop.max_iterations = "3";
+  edits.loop.break_when = { file: "", key: "", value: "" };
+  edits.loop.children[0] = { ...edits.loop.children[0], run: "review-v2.sh" };
+  const built = applyStepEdits(loopStep, edits);
+  assert.deepEqual(built, {
+    name: "review-loop",
+    loop: {
+      max_iterations: 3,
+      on_exhaust: "fail",
+      steps: [{ name: "review", run: "review-v2.sh" }, { name: "check", agent: "check" }],
+    },
+  });
+  assert.equal(loopStep.loop.max_iterations, 5, "the original step is not mutated");
+});
+
+test("applyStepEdits drops the loop block when the kind changes away from loop", () => {
+  const gated = applyStepEdits(loopStep, { ...stepEditorState(loopStep), kind: "gate", gate: { message: "Go?" } });
+  assert.deepEqual(gated, { name: "review-loop", gate: { message: "Go?" } });
 });

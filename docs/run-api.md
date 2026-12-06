@@ -84,10 +84,11 @@ A job looks like this:
 | `pipeline`, `vars`, `title` | What the job runs, as in the request (`vars` includes `repo` plus resolved pipeline inputs; `preset` is also returned as a backwards-compatible alias of `pipeline`) |
 | `base_branch` | Target base branch when the job targets a non-default branch. Left out when targeting the repository's default branch |
 | `state` | Where the job is. See the table below |
-| `gate` | Present when a job is waiting at an [approval gate](factory.md#approval-gates) or has a recorded gate decision. While `waiting`, includes `step`, `message`, optional `details`, `waiting_since`, and optional `timeout_at`. Once decided, retains decision history (`decided_by`, `decided_at`, `decision`, and optional `reason`) |
+| `gate` | Present when a job is waiting at an [approval gate](factory.md#approval-gates) or has a recorded gate decision. While `waiting`, includes `step`, `message`, optional `details`, `waiting_since`, and optional `timeout_at`. `step` is a [loop](factory.md#loop-steps) child's step path (`loopName#i:childName`) when the gate is inside a loop. Once decided, retains decision history (`decided_by`, `decided_at`, `decision`, and optional `reason`) |
 | `parent_id` | The parent job's ID when this job was started by a `trigger:` step or `on_merge`. Left out otherwise |
 | `children` | Returned by `GET /machinist/jobs/{id}` when this job triggered downstream child jobs. Each entry has `id`, `pipeline` (and alias `preset`), `state`, and `title` |
-| `current_step` | The pipeline step a running job is on. Empty when the job is not running, or has not started a step yet |
+| `current_step` | The pipeline step a running job is on, a [loop](factory.md#loop-steps) child's step path (`loopName#i:childName`) when the job is inside a loop. Empty when the job is not running, or has not started a step yet |
+| `steps` | Returned by `GET /machinist/jobs/{id}`: the pipeline's steps in order, each with `name` and `agents`, and for a [`loop:` step](factory.md#loop-steps) a `loop` block with `max_iterations` and its child `steps`. A finished run's stage names and `gate.step` use the same step paths, so they show which loop iteration a step ran in |
 | `tokens` | Tokens the job's runs used, added up. It counts a run once the run ends |
 | `cost_usd` | What the job's runs cost in US dollars, added up as runs end. `null` until a run reports a cost. Some harnesses report tokens but no cost |
 | `pr_number`, `pr_state` | The job's pull request, once it has one |

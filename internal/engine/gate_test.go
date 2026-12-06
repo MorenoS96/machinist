@@ -929,3 +929,104 @@ func TestCompleteWaitingReturnsStoreErrors(t *testing.T) {
 		}
 	})
 }
+
+func loopGatePreset() *factory.Factory {
+	return &factory.Factory{Presets: map[string]factory.Preset{
+		"default": {
+			Name:    "default",
+			Timeout: time.Hour,
+			Steps: []runner.Step{
+				{Name: "checkout", Run: "checkout.sh"},
+				{Name: "rev", Loop: &runner.LoopSpec{
+					MaxIterations: 3,
+					BreakWhen:     runner.LoopBreak{File: "review.json", Key: "verdict", Value: "accepted"},
+					OnExhaust:     runner.LoopExhaustFail,
+					Steps: []runner.Step{
+						{Name: "work", Run: "work.sh"},
+						{Name: "approve", Gate: &runner.Gate{Message: "Ship this round?", TimeoutMillis: (24 * time.Hour).Milliseconds()}},
+					},
+				}},
+				{Name: "publish", Run: "publish.sh"},
+			},
+		},
+	}}
+}
+
+func TestCompleteRunWaitingAtGateInsideLoopResolvesGateByStepPath(t *testing.T) {
+	e := newEngine(t)
+	e.Factory = loopGatePreset()
+	now := time.Date(2026, 11, 28, 10, 0, 0, 0, time.UTC)
+	e.now = func() time.Time { return now }
+	e.Store.SetClock(func() time.Time { return now })
+
+	ticket := newTicket(t, e, "api")
+	req := assignRun(t, e)
+
+	if err := e.Complete(t.Context(), req.RunID, protocol.Completion{
+		State:    tickets.RunWaiting,
+		GateStep: "rev#1:approve",
+		Checkpoint: &protocol.Checkpoint{
+			FailedStep: "rev#1:approve",
+			HeadSHA:    "2222222222222222222222222222222222222222",
+			BaseRef:    "origin/HEAD",
+			BaseSHA:    "1111111111111111111111111111111111111111",
+		},
+		Stages: []protocol.StageResult{
+			{Name: "checkout", Kind: "step", State: tickets.RunSucceeded},
+			{Name: "rev#1:work", Kind: "step", State: tickets.RunSucceeded},
+			{Name: "rev#1:approve", Kind: "gate", State: protocol.StageWaiting},
+		},
+	}); err != nil {
+		t.Fatalf("Complete(RunWaiting): %v", err)
+	}
+
+	got, err := e.Store.Ticket(t.Context(), ticket.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.State != tickets.StateWaiting || got.Gate == nil {
+		t.Fatalf("ticket = %+v", got)
+	}
+	// The gate metadata comes from the loop's child gate, found by step path.
+	if got.Gate.Step != "rev#1:approve" || got.Gate.Message != "Ship this round?" {
+		t.Fatalf("gate = %+v", got.Gate)
+	}
+	if got.Gate.TimeoutAt == nil || !got.Gate.TimeoutAt.Equal(now.Add(24*time.Hour)) {
+		t.Fatalf("TimeoutAt = %v, want %v", got.Gate.TimeoutAt, now.Add(24*time.Hour))
+	}
+}
+
+func TestResolveTriggersAllowsTriggerInsideLoopByStepPath(t *testing.T) {
+	e := newEngine(t)
+	fac := &factory.Factory{Presets: map[string]factory.Preset{
+		"default": {
+			Name: "default",
+			Steps: []runner.Step{
+				{Name: "checkout", Run: "true"},
+				{Name: "rev", Loop: &runner.LoopSpec{
+					MaxIterations: 2,
+					Steps: []runner.Step{
+						{Name: "notify", Trigger: &runner.Trigger{Preset: "deploy"}},
+						{Name: "approve", Gate: &runner.Gate{Message: "Go?"}},
+					},
+				}},
+				{Name: "publish", Run: "true"},
+			},
+		},
+		"deploy": {Name: "deploy", Steps: []runner.Step{{Name: "ship", Run: "true"}}},
+	}}
+	parent := tickets.Ticket{ID: "t_1", Agent: "default", Title: "Loop triggers", Repo: "owner/repo"}
+	run := tickets.Run{ID: "run_1"}
+
+	pending := e.resolveTriggers(t.Context(), fac, parent, run, tickets.RunSucceeded, "", []protocol.TriggerRequest{
+		{Step: "rev#1:notify", Preset: "deploy"},
+		{Step: "rev#2:notify", Preset: "deploy"},
+		{Step: "rev#3:notify", Preset: "deploy"}, // beyond max iterations: unauthorized
+	})
+	if len(pending) != 2 {
+		t.Fatalf("pending = %+v, want the two in-range iteration triggers", pending)
+	}
+	if pending[0].Preset != "deploy" || pending[0].ParentTicketID != "t_1" {
+		t.Fatalf("pending = %+v", pending[0])
+	}
+}

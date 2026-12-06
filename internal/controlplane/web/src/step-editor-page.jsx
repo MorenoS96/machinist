@@ -3,7 +3,10 @@ import { Plus, Trash2 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { ErrorBanner } from "@/components/ui/error-banner";
 import { api, SignedOutError } from "./api.js";
-import { applyStepEdits, KNOWN_HARNESSES, stepEditorState, STEP_KINDS, stepKind, updateStep } from "./pipelines.js";
+import { applyStepEdits, KNOWN_HARNESSES, moveStep, stepEditorState, STEP_KINDS, stepKind, updateStep } from "./pipelines.js";
+
+// CHILD_KINDS are the step kinds a loop child may be: a child never loops.
+const CHILD_KINDS = ["shell", "agent", "gate", "trigger"];
 
 // StepEditorPage edits every field of one step of one pipeline, the way the
 // factory YAML would be written by hand: pick the step kind (shell, agent,
@@ -92,7 +95,20 @@ export function StepEditorPage({ role = "admin", onSignedOut, initialPipeline = 
     const patch = { kind };
     if (kind === "gate" && !form.gate) patch.gate = { message: "", timeout: "", details: "" };
     if (kind === "trigger" && !form.trigger) patch.trigger = { preset: "", vars: [] };
+    if (kind === "loop" && !form.loop) patch.loop = { max_iterations: "", break_when: { file: "", key: "", value: "" }, on_exhaust: "fail", children: [] };
     editForm(patch);
+  }
+
+  function editChild(index, patch) {
+    editForm({ loop: { ...form.loop, children: form.loop.children.map((child, position) => position === index ? { ...child, ...patch } : child) } });
+  }
+
+  function changeChildKind(index, kind) {
+    const child = form.loop.children[index];
+    const patch = { kind };
+    if (kind === "gate" && !child.gate) patch.gate = { message: "", timeout: "", details: "" };
+    if (kind === "trigger" && !child.trigger) patch.trigger = { preset: "", vars: [] };
+    editChild(index, patch);
   }
 
   function editVarRow(index, field, value) {
@@ -203,6 +219,67 @@ export function StepEditorPage({ role = "admin", onSignedOut, initialPipeline = 
             </label>
           </>}
 
+          {form.kind === "loop" && form.loop && <>
+            <label>Max iterations
+              <input aria-label="Loop max iterations" value={form.loop.max_iterations}
+                onChange={event => editForm({ loop: { ...form.loop, max_iterations: event.target.value } })} />
+            </label>
+            <label>On exhaust
+              <select aria-label="Loop on exhaust" value={form.loop.on_exhaust}
+                onChange={event => editForm({ loop: { ...form.loop, on_exhaust: event.target.value } })}>
+                <option value="fail">fail</option>
+                <option value="continue">continue</option>
+              </select>
+            </label>
+            <label>Break file
+              <input aria-label="Loop break file" value={form.loop.break_when.file}
+                onChange={event => editForm({ loop: { ...form.loop, break_when: { ...form.loop.break_when, file: event.target.value } } })} />
+            </label>
+            <label>Break key
+              <input aria-label="Loop break key" value={form.loop.break_when.key}
+                onChange={event => editForm({ loop: { ...form.loop, break_when: { ...form.loop.break_when, key: event.target.value } } })} />
+            </label>
+            <label>Break value
+              <input aria-label="Loop break value" value={form.loop.break_when.value}
+                onChange={event => editForm({ loop: { ...form.loop, break_when: { ...form.loop.break_when, value: event.target.value } } })} />
+            </label>
+            <div className="step-editor-vars step-editor-wide">
+              <span className="step-editor-vars-label">Loop steps</span>
+              {form.loop.children.map((child, index) => <div className="step-var-row" key={index}>
+                <input aria-label={`Child name ${index + 1}`} placeholder="name" value={child.name}
+                  onChange={event => editChild(index, { name: event.target.value })} />
+                <select aria-label={`Child kind ${index + 1}`} value={child.kind}
+                  onChange={event => changeChildKind(index, event.target.value)}>
+                  {CHILD_KINDS.map(kind => <option key={kind} value={kind}>{kind}</option>)}
+                </select>
+                {child.kind === "shell" && <input aria-label={`Child run ${index + 1}`} placeholder="run" value={child.run}
+                  onChange={event => editChild(index, { run: event.target.value })} />}
+                {child.kind === "agent" && <input aria-label={`Child agent ${index + 1}`} placeholder="agent" value={child.agent}
+                  onChange={event => editChild(index, { agent: event.target.value })} />}
+                {child.kind === "gate" && <input aria-label={`Child gate message ${index + 1}`} placeholder="gate message" value={child.gate?.message || ""}
+                  onChange={event => editChild(index, { gate: { ...child.gate, message: event.target.value } })} />}
+                {child.kind === "trigger" && <input aria-label={`Child trigger preset ${index + 1}`} placeholder="preset" value={child.trigger?.preset || ""}
+                  onChange={event => editChild(index, { trigger: { ...child.trigger, preset: event.target.value } })} />}
+                <Button type="button" variant="ghost" size="icon" aria-label={`Move child up ${index + 1}`}
+                  onClick={() => editForm({ loop: { ...form.loop, children: moveStep(form.loop.children, index, index - 1) } })}>
+                  ↑
+                </Button>
+                <Button type="button" variant="ghost" size="icon" aria-label={`Move child down ${index + 1}`}
+                  onClick={() => editForm({ loop: { ...form.loop, children: moveStep(form.loop.children, index, index + 1) } })}>
+                  ↓
+                </Button>
+                <Button type="button" variant="ghost" size="icon" aria-label={`Remove child ${index + 1}`}
+                  onClick={() => editForm({ loop: { ...form.loop, children: form.loop.children.filter((_, position) => position !== index) } })}>
+                  <Trash2 className="size-3.5" aria-hidden="true" />
+                </Button>
+              </div>)}
+              <Button type="button" variant="outline" size="sm"
+                onClick={() => editForm({ loop: { ...form.loop, children: [...form.loop.children, stepEditorState({})] } })}>
+                <Plus className="size-3.5" aria-hidden="true" />Add child step
+              </Button>
+            </div>
+          </>}
+
           {form.kind === "trigger" && form.trigger && <>
             <label>Trigger preset
               <input aria-label="Trigger preset" value={form.trigger.preset}
@@ -232,6 +309,7 @@ export function StepEditorPage({ role = "admin", onSignedOut, initialPipeline = 
           {form.kind === "trigger" && "A trigger step starts another pipeline or preset; vars are strings passed to it. No run, agent, timeout, harness or model."}
           {form.kind === "shell" && "A shell step runs a command in the job workspace."}
           {form.kind === "agent" && "An agent step runs one of the factory agents; harness must be pi, claude, codex or agy."}
+          {form.kind === "loop" && "A loop step repeats its child steps up to max_iterations times, ending early when the break control file's JSON key equals the value; on exhaust fails the job or continues. Children may not loop."}
           {" "}Before/after order steps and only apply in pipelines using extends. The factory validates on Save.
         </p>
       </fieldset>

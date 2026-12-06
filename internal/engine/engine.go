@@ -800,13 +800,10 @@ func (e *Engine) Complete(ctx context.Context, runID string, completion protocol
 	return nil
 }
 
+// presetStepIndex returns the index of the step named name, resolving a loop
+// step path (loopName#i:childName) to the index of the loop that contains it.
 func presetStepIndex(steps []runner.Step, name string) int {
-	for i, step := range steps {
-		if step.Name == name {
-			return i
-		}
-	}
-	return -1
+	return runner.StepIndex(steps, name)
 }
 
 func (e *Engine) resolveTriggers(ctx context.Context, fac *factory.Factory, parent tickets.Ticket, run tickets.Run, runStatus, gateStepName string, triggers []protocol.TriggerRequest) []tickets.PendingTrigger {
@@ -832,14 +829,14 @@ func (e *Engine) resolveTriggers(ctx context.Context, fac *factory.Factory, pare
 	}
 	maxStepIdx := len(parentPreset.Steps)
 	for i := minStepIdx; i < len(parentPreset.Steps); i++ {
-		if parentPreset.Steps[i].Gate != nil {
+		if stepHasGate(parentPreset.Steps[i]) {
 			maxStepIdx = i
 			break
 		}
 	}
 	if runStatus == tickets.RunWaiting {
 		gateIdx := presetStepIndex(parentPreset.Steps, gateStepName)
-		if gateStepName == "" || gateIdx < minStepIdx || gateIdx >= len(parentPreset.Steps) || parentPreset.Steps[gateIdx].Gate == nil {
+		if gateStepName == "" || gateIdx < minStepIdx || gateIdx >= len(parentPreset.Steps) || lookupGateIn(fac, parent.Agent, gateStepName) == nil {
 			fmt.Fprintf(e.Log, "machinist: ignoring triggers for job %s run %s: waiting gate step %q not declared in preset %q\n", parent.ID, run.ID, gateStepName, parent.Agent)
 			return nil
 		}
@@ -850,8 +847,34 @@ func (e *Engine) resolveTriggers(ctx context.Context, fac *factory.Factory, pare
 	}
 	allowed := make(map[string]*runner.Trigger)
 	for _, step := range parentPreset.Steps[minStepIdx:maxStepIdx] {
-		if step.Trigger != nil {
+		switch {
+		case step.Trigger != nil:
 			allowed[step.Name] = step.Trigger
+		case step.Loop != nil:
+			// A trigger inside a loop fires with its instance's step path;
+			// allow the path of every iteration.
+			for iteration := 1; iteration <= step.Loop.MaxIterations; iteration++ {
+				for _, child := range step.Loop.Steps {
+					if child.Trigger != nil {
+						allowed[fmt.Sprintf("%s#%d:%s", step.Name, iteration, child.Name)] = child.Trigger
+					}
+				}
+			}
+		}
+	}
+	// The first gate may sit inside a loop: a run pauses at that child of
+	// every iteration, so triggers of the children before it can have fired.
+	if maxStepIdx < len(parentPreset.Steps) && parentPreset.Steps[maxStepIdx].Loop != nil {
+		loop := parentPreset.Steps[maxStepIdx]
+		for iteration := 1; iteration <= loop.Loop.MaxIterations; iteration++ {
+			for _, child := range loop.Loop.Steps {
+				if child.Gate != nil {
+					break
+				}
+				if child.Trigger != nil {
+					allowed[fmt.Sprintf("%s#%d:%s", loop.Name, iteration, child.Name)] = child.Trigger
+				}
+			}
 		}
 	}
 
@@ -1042,12 +1065,27 @@ func buildChildVars(parentVars map[string]string, targetPreset factory.Preset, o
 	return childVars
 }
 
+// lookupGateIn finds the gate of a preset step, by bare name or by loop
+// step path (loopName#i:childName) for a gate inside a loop body.
 func lookupGateIn(fac *factory.Factory, presetName, stepName string) *runner.Gate {
 	if stepName == "" || fac == nil {
 		return nil
 	}
 	preset, ok := fac.Preset(presetName)
 	if !ok {
+		return nil
+	}
+	if loopName, _, childName, isPath := runner.ParseStepPath(stepName); isPath {
+		for _, step := range preset.Steps {
+			if step.Name == loopName && step.Loop != nil {
+				for _, child := range step.Loop.Steps {
+					if child.Name == childName && child.Gate != nil {
+						copied := *child.Gate
+						return &copied
+					}
+				}
+			}
+		}
 		return nil
 	}
 	for _, step := range preset.Steps {
@@ -1057,6 +1095,23 @@ func lookupGateIn(fac *factory.Factory, presetName, stepName string) *runner.Gat
 		}
 	}
 	return nil
+}
+
+// stepHasGate reports whether a step is a gate or holds one in its loop
+// body: a run pauses at the first of them, so a trigger step after it never
+// ran.
+func stepHasGate(step runner.Step) bool {
+	if step.Gate != nil {
+		return true
+	}
+	if step.Loop != nil {
+		for _, child := range step.Loop.Steps {
+			if stepHasGate(child) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func (e *Engine) remainingBudgetMillisFor(run tickets.Run, ticket tickets.Ticket) *int64 {

@@ -32,7 +32,7 @@ async function eventually(check, attempts = 60) {
 }
 
 async function clickButton(text, scope = document) {
-  const button = [...scope.querySelectorAll("button")].find(candidate => candidate.textContent.trim() === text);
+  const button = [...scope.querySelectorAll("button")].find(candidate => candidate.textContent.trim() === text || candidate.getAttribute("aria-label") === text);
   assert.ok(button, `no button labeled ${JSON.stringify(text)}`);
   await act(async () => button.click());
 }
@@ -67,6 +67,15 @@ function fakeBackend() {
         { name: "work", run: "true" },
         { name: "approval", gate: { message: "Ship it?" } },
         { name: "deploy", trigger: { preset: "release", vars: { env: "prod" } } },
+        {
+          name: "review-loop",
+          loop: {
+            max_iterations: 3,
+            break_when: { file: "review.json", key: "verdict", value: "accepted" },
+            on_exhaust: "fail",
+            steps: [{ name: "review", run: "review.sh" }],
+          },
+        },
       ],
     },
   };
@@ -183,6 +192,65 @@ test("Step editor edits every field of a step and saves through the PUT flow", {
     name: "deploy", trigger: { preset: "release", vars: { env: "staging", region: "eu" } },
   }));
   assert.equal(backend.sources.default.description, "Default pipeline.", "the rest of the pipeline round-trips");
+});
+
+test("Step editor edits a loop step: config, children and save", { timeout: 30000 }, async context => {
+  const { dom, cleanup } = setupDOM();
+  const server = await createServer({ server: { middlewareMode: true, hmr: false }, appType: "custom", logLevel: "silent" });
+  const { createRoot } = await import("react-dom/client");
+  const root = createRoot(document.getElementById("root"));
+  context.after(async () => {
+    await act(async () => root.unmount());
+    await server.close();
+    cleanup();
+  });
+
+  const backend = fakeBackend();
+  globalThis.fetch = backend.fetch;
+
+  const { StepEditorPage } = await server.ssrLoadModule("/src/step-editor-page.jsx");
+  await act(async () => root.render(React.createElement(StepEditorPage, {
+    role: "admin", onSignedOut() {}, initialPipeline: "default", initialStep: "4",
+  })));
+
+  // The loop step opens with its config and its one child.
+  await eventually(() => {
+    assert.equal(document.querySelector('select[aria-label="Step kind"]').value, "loop");
+    assert.equal(document.querySelector('input[aria-label="Loop max iterations"]').value, "3");
+    assert.equal(document.querySelector('input[aria-label="Loop break file"]').value, "review.json");
+    assert.equal(document.querySelector('input[aria-label="Loop break value"]').value, "accepted");
+    assert.equal(document.querySelector('select[aria-label="Loop on exhaust"]').value, "fail");
+    assert.equal(document.querySelector('input[aria-label="Child name 1"]').value, "review");
+    assert.equal(document.querySelector('input[aria-label="Child run 1"]').value, "review.sh");
+  });
+
+  // Edit the config, change the child, add a gate child, reorder, save.
+  await typeIntoLabel("Loop max iterations", "5");
+  await typeIntoLabel("Child run 1", "review-v2.sh");
+  await clickButton("Add child step");
+  await typeIntoLabel("Child name 2", "approval");
+  await selectValue("Child kind 2", "gate");
+  await typeIntoLabel("Child gate message 2", "Ship it?");
+  await clickButton("Move child up 2");
+  await eventually(() => assert.equal(document.querySelector('input[aria-label="Child name 1"]').value, "approval"));
+  await clickButton("Save");
+  await eventually(() => {
+    assert.ok(backend.calls.includes("PUT /api/v1/pipelines/default"));
+    assert.deepEqual(backend.sources.default.steps[4], {
+      name: "review-loop",
+      loop: {
+        max_iterations: 5,
+        break_when: { file: "review.json", key: "verdict", value: "accepted" },
+        on_exhaust: "fail",
+        steps: [
+          { name: "approval", gate: { message: "Ship it?" } },
+          { name: "review", run: "review-v2.sh" },
+        ],
+      },
+    });
+  });
+  assert.deepEqual(backend.sources.default.steps[0], { name: "checkout", run: "checkout.sh", timeout: "5m" },
+    "the rest of the pipeline round-trips");
 });
 
 test("Step editor is read-only for viewers", { timeout: 30000 }, async context => {

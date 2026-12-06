@@ -81,9 +81,9 @@ child job.
 
 Each command step runs with `sh -e` in one workspace on one runner. The workspace starts empty,
 so cloning the repository is a step like any other. Steps run in order. The first command
-that fails ends its step and the job, and the steps after it are skipped. There are no
-branches, loops or parallel steps. To review and then fix, write the review step and then
-the fix step.
+that fails ends its step and the job, and the steps after it are skipped. A `loop:` step repeats
+a group of steps until a break condition is met or its retries are exhausted (see
+[Loop steps](#loop-steps)); there are no branches or parallel steps.
 
 Each step is a new process. Steps hand work on through files in the workspace.
 
@@ -303,6 +303,56 @@ How pause and resume work:
 5. **Automations and gates:** A job started by an automation can pause at a gate **only** when the
    gate declares a `timeout:` (so a scheduled job cannot block its schedule indefinitely). If an
    automated job reaches a gate with no `timeout:`, the control plane fails the job immediately.
+
+### Loop steps
+
+A `loop:` step repeats a group of child steps until a break condition ends the loop or its
+retries run out:
+
+```yaml
+- name: review-loop
+  loop:
+    max_iterations: 5 # required, at least 1
+    break_when: # optional; these are the defaults
+      file: review.json # control file a step writes
+      key: verdict # top-level JSON string field
+      value: accepted # value that ends the loop
+    on_exhaust: fail # fail (default) or continue
+    steps:
+      - { name: review, run: review.sh }
+      - { name: revise, run: revise.sh }
+      - { name: check, agent: check }
+```
+
+Fields and syntax rules:
+
+- A loop step may set `name`, `before`, `after`, and `loop` only. It may not set `run`, `agent`,
+  `gate`, `trigger`, `timeout`, `idle_timeout`, `harness`, or `model`; those live on the children.
+  `extends:` cannot override a loop step.
+- `max_iterations` is required and at least 1. The loop runs its children in order up to that
+  many times. Loops cannot be nested.
+- `break_when` is optional and defaults to `review.json` / `verdict` / `accepted`. After each
+  full iteration the runner reads `file` from `$MACHINIST_DIR`, parses it as JSON, and ends the
+  loop when the top-level string field `key` equals `value`. A missing file, bad JSON, or another
+  value keeps the loop going. `file` must match the control file name rules (no `/`, no `..`).
+- `on_exhaust` decides what happens when the loop reaches `max_iterations` without a break:
+  `fail` (the default) fails the job at the loop step, `continue` records the loop as
+  finished-without-break and runs the steps after it.
+- Any step kind is allowed inside a loop, including `gate:` and `trigger:`. Loop children use
+  the normal step rules minus `before`/`after` and nesting. Names must be unique within the
+  loop's steps.
+
+How a loop runs:
+
+1. Each executed child instance gets a **step path** `loopName#i:childName` (`i` is 1-based,
+   for example `review-loop#2:check`). Top-level steps keep their bare names. The path is the
+   name in the event log, the stage results, checkpoints, and gate/resume: the job view shows
+   `review-loop#1:check`, `review-loop#1:revise`, … per iteration.
+2. A child that fails ends the job immediately, like any failing step, with a checkpoint when
+   the loop runs after `checkout`.
+3. A `gate:` child pauses the job exactly like a top-level gate. Approving resumes at the step
+   after the gate: its next sibling, the first child of the next iteration, or — when the gate
+   closes the last iteration — the first step after the loop.
 
 ### Triggers and `on_merge`
 

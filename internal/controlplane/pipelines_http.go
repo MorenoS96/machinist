@@ -43,6 +43,21 @@ type pipelineSourceGate struct {
 	Details string `yaml:"details,omitempty" json:"details,omitempty"`
 }
 
+// pipelineSourceLoop is the loop: block on a step. Its keys mirror the
+// factory's loop schema so a round trip cannot drop a field.
+type pipelineSourceLoop struct {
+	MaxIterations int                  `yaml:"max_iterations" json:"max_iterations"`
+	BreakWhen     *pipelineSourceBreak `yaml:"break_when,omitempty" json:"break_when,omitempty"`
+	OnExhaust     string               `yaml:"on_exhaust,omitempty" json:"on_exhaust,omitempty"`
+	Steps         []pipelineSourceStep `yaml:"steps" json:"steps"`
+}
+
+type pipelineSourceBreak struct {
+	File  string `yaml:"file,omitempty" json:"file,omitempty"`
+	Key   string `yaml:"key,omitempty" json:"key,omitempty"`
+	Value string `yaml:"value,omitempty" json:"value,omitempty"`
+}
+
 type pipelineSourceStep struct {
 	Name        string                 `yaml:"name" json:"name"`
 	Before      string                 `yaml:"before,omitempty" json:"before,omitempty"`
@@ -51,6 +66,7 @@ type pipelineSourceStep struct {
 	Agent       string                 `yaml:"agent,omitempty" json:"agent,omitempty"`
 	Gate        *pipelineSourceGate    `yaml:"gate,omitempty" json:"gate,omitempty"`
 	Trigger     *pipelineSourceTrigger `yaml:"trigger,omitempty" json:"trigger,omitempty"`
+	Loop        *pipelineSourceLoop    `yaml:"loop,omitempty" json:"loop,omitempty"`
 	Timeout     string                 `yaml:"timeout,omitempty" json:"timeout,omitempty"`
 	IdleTimeout string                 `yaml:"idle_timeout,omitempty" json:"idle_timeout,omitempty"`
 	Harness     string                 `yaml:"harness,omitempty" json:"harness,omitempty"`
