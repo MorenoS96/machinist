@@ -148,6 +148,17 @@ test("Pipelines page creates a pipeline, adds steps, saves, and deletes it again
     assert.ok(backend.calls.includes("PUT /api/v1/pipelines/test-flow"));
   });
 
+  // Each step's Edit link opens the Step editor tab on that step in a new
+  // browser tab, preloaded with the clicked pipeline and step.
+  const editLinks = [...document.querySelectorAll("a.pipeline-step-open")];
+  assert.deepEqual(editLinks.map(link => link.getAttribute("aria-label")), ["Edit work", "Edit lint", "Edit build"]);
+  assert.deepEqual(editLinks.map(link => link.getAttribute("target")), ["_blank", "_blank", "_blank"]);
+  assert.deepEqual(editLinks.map(link => link.getAttribute("href")), [
+    "#/steps?pipeline=test-flow&step=0",
+    "#/steps?pipeline=test-flow&step=1",
+    "#/steps?pipeline=test-flow&step=2",
+  ]);
+
   // Delete the pipeline; the list drops back to the two shipped ones.
   await clickButton("Delete pipeline");
   await eventually(() => {

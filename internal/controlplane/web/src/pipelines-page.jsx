@@ -193,8 +193,15 @@ export function PipelinesPage({ role = "admin", onSignedOut }) {
             {stepList.map((step, index) => <li key={`${step.name}-${index}`} className="pipeline-step-row">
               <span className="pipeline-step-index">{index + 1}</span>
               <span className={`pill pipeline-step-kind`} data-kind={stepKind(step)}>{stepKind(step)}</span>
-              <span className="pipeline-step-name">{step.name}</span>
-              <span className="pipeline-step-summary">{stepSummary(step)}</span>
+              {canEdit ? <a className="pipeline-step-open" target="_blank" rel="noreferrer"
+                aria-label={`Edit ${step.name}`}
+                href={`#/steps?pipeline=${encodeURIComponent(selected)}&step=${index}`}>
+                <span className="pipeline-step-name">{step.name}</span>
+                <span className="pipeline-step-summary">{stepSummary(step)}</span>
+              </a> : <>
+                <span className="pipeline-step-name">{step.name}</span>
+                <span className="pipeline-step-summary">{stepSummary(step)}</span>
+              </>}
               {canEdit && <span className="pipeline-step-actions">
                 <Button type="button" variant="outline" size="icon" aria-label={`Move ${step.name} up`}
                   disabled={index === 0} onClick={() => updateSteps(moveStep(stepList, index, index - 1))}>
