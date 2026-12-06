@@ -125,3 +125,25 @@ func TestBuildMCPStepsShowsLoopChildrenInPlace(t *testing.T) {
 		}
 	}
 }
+
+func TestStepViewsExposeLoopShape(t *testing.T) {
+	fac := loopGateFactory()
+	views := stepViews(fac, fac.Presets["default"])
+	if len(views) != 3 {
+		t.Fatalf("views = %+v", views)
+	}
+	rev := views[1]
+	if rev.Loop == nil {
+		t.Fatalf("loop step has no loop shape: %+v", rev)
+	}
+	if rev.Loop.MaxIterations != 2 {
+		t.Fatalf("max_iterations = %d", rev.Loop.MaxIterations)
+	}
+	var children []string
+	for _, child := range rev.Loop.Steps {
+		children = append(children, child.Name)
+	}
+	if len(children) != 3 || children[0] != "work" || children[1] != "approve" || children[2] != "finish" {
+		t.Fatalf("children = %v", children)
+	}
+}

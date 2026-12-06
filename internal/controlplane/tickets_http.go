@@ -1303,15 +1303,33 @@ type presetStepLoopView struct {
 // stepView is one step and the agents it runs, with their harness and model.
 type stepView struct {
 	Name   string           `json:"name"`
+	Loop   *stepViewLoop    `json:"loop,omitempty"`
 	Agents []protocol.Agent `json:"agents"`
 }
 
+// stepViewLoop is the loop shape of a step: how often it repeats and its
+// child steps, so a job view can show iteration i/N.
+type stepViewLoop struct {
+	MaxIterations int        `json:"max_iterations"`
+	Steps         []stepView `json:"steps"`
+}
+
 func stepViews(loaded *factory.Factory, preset factory.Preset) []stepView {
-	steps := make([]stepView, 0, len(preset.Steps))
-	for _, step := range preset.Steps {
-		steps = append(steps, stepView{Name: step.Name, Agents: loaded.StepAgents(preset.EffectiveStep(step))})
+	return stepViewsFor(loaded, preset, preset.Steps)
+}
+
+// stepViewsFor builds the views of one step list, recursing into loop bodies
+// so a loop step carries its children.
+func stepViewsFor(loaded *factory.Factory, preset factory.Preset, steps []runner.Step) []stepView {
+	views := make([]stepView, 0, len(steps))
+	for _, step := range steps {
+		view := stepView{Name: step.Name, Agents: loaded.StepAgents(preset.EffectiveStep(step))}
+		if step.Loop != nil {
+			view.Loop = &stepViewLoop{MaxIterations: step.Loop.MaxIterations, Steps: stepViewsFor(loaded, preset, step.Loop.Steps)}
+		}
+		views = append(views, view)
 	}
-	return steps
+	return views
 }
 
 func presetStepViews(loaded *factory.Factory, preset factory.Preset) []presetStepView {

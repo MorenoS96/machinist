@@ -162,6 +162,7 @@ export function factoryUpdateLine(updates = []) {
 // stepKind classifies a pipeline step as a gate, a downstream trigger, a direct
 // agent step, a shell script that invokes agents, or a pure shell step.
 export function stepKind(step) {
+  if (step?.loop) return "loop";
   if (step?.gate) return "gate";
   if (step?.trigger) return "trigger";
   const agents = step?.agents || [];
@@ -176,6 +177,7 @@ export function stepKind(step) {
 
 export function stepKindLabel(step) {
   const kind = stepKind(step);
+  if (kind === "loop") return "Loop";
   if (kind === "gate") return "Gate";
   if (kind === "trigger") return "Trigger";
   if (kind === "agent") return "Agent";
@@ -186,7 +188,7 @@ export function stepKindLabel(step) {
 // stepShellPreview is the first line of a shell-only step's command, for its
 // compact pipeline node.
 export function stepShellPreview(step) {
-  if (step?.gate || step?.trigger || (step?.agents || []).length > 0) return "";
+  if (step?.loop || step?.gate || step?.trigger || (step?.agents || []).length > 0) return "";
   return (step?.run || "").trim().split("\n")[0]?.trim() || "";
 }
 
@@ -194,6 +196,7 @@ export function stepShellPreview(step) {
 // non-agent steps (gate message, trigger target pipeline, or shell command).
 export function stepNodePreview(step) {
   const kind = stepKind(step);
+  if (kind === "loop") return `up to ${step?.loop?.max_iterations ?? "?"} times`;
   if (kind === "gate") return (step?.gate?.message || "").trim().split("\n")[0]?.trim() || "";
   if (kind === "trigger") {
     const target = step?.trigger?.pipeline || step?.trigger?.preset;
