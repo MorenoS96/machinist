@@ -160,6 +160,7 @@ function Pipeline({ nodes, onChoose, now = Date.now(), compact = false, ariaLabe
         <button type="button" className="pipeline-node" disabled={empty} onClick={onChoose ? () => onChoose(step.name) : undefined} aria-label={`${step.name}: ${stateWords[step.state] || step.state}`}>
           <Icon className={`size-4 shrink-0 ${tone}`} aria-hidden="true" />
           <span className="pipeline-name">{step.name}</span>
+          {step.loop && <span className="pipeline-meta" title="Loop iteration">iter {step.loop.iteration}/{step.loop.max ?? "?"}</span>}
           <span className="pipeline-meta">{meta}</span>
           {!compact && <AgentBadges agents={step.agents} step={step.name} compact className="pipeline-agents" />}
         </button>

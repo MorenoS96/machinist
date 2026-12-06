@@ -3,6 +3,7 @@
 // the step list immutably.
 
 export function stepKind(step) {
+  if (step.loop) return "loop";
   if (step.gate) return "gate";
   if (step.trigger) return "trigger";
   if (step.agent) return "agent";
@@ -10,6 +11,7 @@ export function stepKind(step) {
 }
 
 export function stepSummary(step) {
+  if (step.loop) return `up to ${step.loop.max_iterations ?? "?"} times`;
   if (step.gate) return step.gate.message || "approval gate";
   if (step.trigger) return step.trigger.preset || step.trigger.pipeline || "downstream job";
   if (step.agent) return step.agent;
@@ -37,9 +39,9 @@ export function moveStep(steps, from, to) {
 }
 
 // The step kinds the factory accepts, mutually exclusive: a step carries run
-// (shell), agent, gate or trigger — never a mix — and gate/trigger steps
-// forbid timeout, idle_timeout, harness and model.
-export const STEP_KINDS = ["shell", "agent", "gate", "trigger"];
+// (shell), agent, gate, trigger or loop — never a mix — and gate/trigger
+// steps forbid timeout, idle_timeout, harness and model.
+export const STEP_KINDS = ["shell", "agent", "gate", "trigger", "loop"];
 
 // The harness names the factory accepts; the form offers them as suggestions.
 export const KNOWN_HARNESSES = ["pi", "claude", "codex", "agy"];
@@ -78,6 +80,16 @@ export function stepEditorState(step) {
     idle_timeout: step.idle_timeout || "",
     gate: step.gate ? Object.fromEntries(GATE_FIELDS.map(field => [field, step.gate[field] || ""])) : null,
     trigger: step.trigger ? { preset: step.trigger.preset || "", vars: varsToRows(step.trigger.vars) } : null,
+    loop: step.loop ? {
+      max_iterations: step.loop.max_iterations != null ? String(step.loop.max_iterations) : "",
+      break_when: {
+        file: step.loop.break_when?.file || "",
+        key: step.loop.break_when?.key || "",
+        value: step.loop.break_when?.value || "",
+      },
+      on_exhaust: step.loop.on_exhaust || "",
+      children: (step.loop.steps || []).map(stepEditorState),
+    } : null,
   };
 }
 
@@ -109,6 +121,26 @@ export function applyStepEdits(step, edits) {
     const vars = rowsToVars((edits.trigger || {}).vars);
     if (Object.keys(vars).length) trigger.vars = vars;
     if (Object.keys(trigger).length) next.trigger = trigger;
+  } else if (kind === "loop") {
+    const loopEdits = edits.loop || {};
+    const loop = {};
+    const maxIterations = Number(String(loopEdits.max_iterations ?? "").trim());
+    if (Number.isInteger(maxIterations) && maxIterations >= 1) loop.max_iterations = maxIterations;
+    const breakWhen = loopEdits.break_when || {};
+    const breakFile = (breakWhen.file ?? "").trim();
+    const breakKey = (breakWhen.key ?? "").trim();
+    const breakValue = (breakWhen.value ?? "").trim();
+    if (breakFile || breakKey || breakValue) {
+      loop.break_when = {};
+      if (breakFile) loop.break_when.file = breakFile;
+      if (breakKey) loop.break_when.key = breakKey;
+      if (breakValue) loop.break_when.value = breakValue;
+    }
+    const onExhaust = (loopEdits.on_exhaust ?? "").trim();
+    if (onExhaust) loop.on_exhaust = onExhaust;
+    const children = (loopEdits.children || []).map((child, index) => applyStepEdits((step.loop?.steps || [])[index] || {}, child));
+    if (children.length) loop.steps = children;
+    next.loop = loop;
   } else {
     if (kind === "agent") {
       const agent = (edits.agent ?? "").trim();

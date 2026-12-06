@@ -1184,15 +1184,22 @@ func buildMCPSteps(preset []stepView, latestRun *tickets.Run, started []string) 
 		}
 	}
 
-	planned := make(map[string]bool, len(preset))
-	for _, step := range preset {
-		planned[step.Name] = true
+	// A loop step runs as its children's step paths (loopName#i:childName),
+	// so a name is in the preset when it matches a step or is one of its
+	// loop children's paths.
+	planned := func(name string) bool {
+		for _, step := range preset {
+			if name == step.Name || strings.HasPrefix(name, step.Name+"#") {
+				return true
+			}
+		}
+		return false
 	}
 	seen := make(map[string]mcpJobStep, len(ran))
 	allInPreset := true
 	for _, step := range ran {
 		seen[step.Name] = step
-		if !planned[step.Name] {
+		if !planned(step.Name) {
 			allInPreset = false
 		}
 	}
@@ -1208,7 +1215,17 @@ func buildMCPSteps(preset []stepView, latestRun *tickets.Run, started []string) 
 	for _, step := range preset {
 		if existing, ok := seen[step.Name]; ok {
 			steps = append(steps, existing)
-		} else {
+			continue
+		}
+		// A loop step ran as its children's step paths; show them in place.
+		appended := false
+		for _, ran := range ran {
+			if strings.HasPrefix(ran.Name, step.Name+"#") {
+				steps = append(steps, ran)
+				appended = true
+			}
+		}
+		if !appended {
 			steps = append(steps, mcpJobStep{Name: step.Name, State: unreached})
 		}
 	}

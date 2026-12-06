@@ -77,14 +77,41 @@ export function pollEvents(run) {
 // otherwise the ones the preset says it runs.
 export function pipeline(presetSteps = [], ran = [], runStatus = "") {
   const going = !runStatus || runStatus === "running" || runStatus === "queued" || runStatus === "waiting";
-  const preset = presetSteps.map(step => typeof step === "string" ? { name: step, agents: [] } : { name: step.name, agents: step.agents || [] });
-  const planned = new Map(preset.map(step => [step.name, step.agents]));
+  const preset = presetSteps.map(step => typeof step === "string" ? { name: step, agents: [], loop: null } : { name: step.name, agents: step.agents || [], loop: step.loop || null });
+  // A loop step runs as its children's step paths (loopName#i:childName),
+  // so a planned name also covers every path under a loop step.
+  const planned = name => preset.some(step => name === step.name || (step.loop && name.startsWith(step.name + "#")));
   const seen = new Map(ran.map(step => [step.name, step]));
-  const names = ran.length && ran.some(step => !planned.has(step.name)) ? ran.map(step => step.name) : preset.length ? preset.map(step => step.name) : ran.map(step => step.name);
-  return names.map(name => {
-    const step = seen.get(name) || { name, output: "", error: "", state: going ? "pending" : "skipped" };
-    return { ...step, agents: Array.isArray(step.agents) ? step.agents : planned.get(name) || [] };
-  });
+  const names = ran.length && ran.some(step => !planned(step.name)) ? ran.map(step => step.name) : preset.length ? preset.map(step => step.name) : ran.map(step => step.name);
+  const nodes = [];
+  for (const name of names) {
+    const presetStep = preset.find(step => step.name === name);
+    const step = seen.get(name);
+    if (!step && presetStep?.loop) {
+      // The loop ran as its children's step paths; show them in its place.
+      const children = ran.filter(candidate => candidate.name.startsWith(name + "#"));
+      if (children.length) {
+        for (const child of children) nodes.push(loopNode(child, presetStep));
+        continue;
+      }
+      nodes.push({ name, output: "", error: "", state: going ? "pending" : "skipped", agents: presetStep.agents || [] });
+      continue;
+    }
+    if (!step) {
+      nodes.push({ name, output: "", error: "", state: going ? "pending" : "skipped", agents: presetStep?.agents || [] });
+      continue;
+    }
+    nodes.push({ ...step, agents: Array.isArray(step.agents) ? step.agents : presetStep?.agents || [] });
+  }
+  return nodes;
+}
+
+// loopNode carries the iteration metadata of a loop child's step path
+// (loopName#i:childName) so the view can show which round it belongs to.
+function loopNode(child, presetStep) {
+  const match = /^([^#]+)#(\d+):(.*)$/.exec(child.name);
+  const loop = match ? { name: presetStep.name, iteration: Number(match[2]), max: presetStep.loop?.max_iterations || null, child: match[3] } : null;
+  return { ...child, loop, agents: Array.isArray(child.agents) ? child.agents : presetStep.agents || [] };
 }
 
 // stepTime is how long a step took, or, while it runs, how long it has run.

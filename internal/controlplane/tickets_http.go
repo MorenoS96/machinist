@@ -361,13 +361,17 @@ func buildChildSteps(preset []stepView, child tickets.Ticket, runs []tickets.Run
 		}
 	}
 
-	planned := make(map[string]bool, len(preset))
-	for _, step := range preset {
-		planned[step.Name] = true
+	planned := func(name string) bool {
+		for _, step := range preset {
+			if name == step.Name || strings.HasPrefix(name, step.Name+"#") {
+				return true
+			}
+		}
+		return false
 	}
 	allInPreset := true
 	for _, name := range order {
-		if !planned[name] {
+		if !planned(name) {
 			allInPreset = false
 			break
 		}
@@ -389,7 +393,17 @@ func buildChildSteps(preset []stepView, child tickets.Ticket, runs []tickets.Run
 	for _, step := range preset {
 		if existing, ok := seen[step.Name]; ok {
 			steps = append(steps, existing)
-		} else {
+			continue
+		}
+		// A loop step ran as its children's step paths; show them in place.
+		appended := false
+		for _, name := range order {
+			if strings.HasPrefix(name, step.Name+"#") {
+				steps = append(steps, seen[name])
+				appended = true
+			}
+		}
+		if !appended {
 			steps = append(steps, childStepView{Name: step.Name, State: unreached})
 		}
 	}
@@ -503,13 +517,10 @@ func presetStepsFrom(loaded *factory.Factory, name, harnessName, model string) [
 	return stepViews(loaded, preset.WithOverride(harnessName, model))
 }
 
+// presetStepIndex returns the index of the step named name, resolving a loop
+// step path (loopName#i:childName) to the index of the loop that contains it.
 func presetStepIndex(preset factory.Preset, name string) int {
-	for index, step := range preset.Steps {
-		if step.Name == name {
-			return index
-		}
-	}
-	return -1
+	return runner.StepIndex(preset.Steps, name)
 }
 
 func (s *Server) rerunTicketWithBody(w http.ResponseWriter, r *http.Request, id, tokenName string) (tickets.Ticket, bool) {
@@ -668,13 +679,22 @@ func (s *Server) approveGate(ctx context.Context, id, by, reason string) (ticket
 	if gateIdx < 0 {
 		return tickets.Ticket{}, fmt.Errorf("%w: gate step %q is no longer in pipeline %q; cancel this job instead", errGateUnresumable, gateStep, existing.Agent)
 	}
-	if preset.Steps[gateIdx].Gate == nil {
-		return tickets.Ticket{}, fmt.Errorf("%w: step %q in pipeline %q is no longer a gate; cancel this job instead", errGateUnresumable, gateStep, existing.Agent)
+	var nextStep string
+	if _, _, _, isPath := runner.ParseStepPath(gateStep); isPath {
+		// The gate is a loop child; the run resumes inside or after the loop.
+		nextStep, err = nextStepAfterLoopGate(preset, gateIdx, gateStep)
+		if err != nil {
+			return tickets.Ticket{}, err
+		}
+	} else {
+		if preset.Steps[gateIdx].Gate == nil {
+			return tickets.Ticket{}, fmt.Errorf("%w: step %q in pipeline %q is no longer a gate; cancel this job instead", errGateUnresumable, gateStep, existing.Agent)
+		}
+		if gateIdx+1 >= len(preset.Steps) {
+			return tickets.Ticket{}, fmt.Errorf("%w: gate step %q has no following step in pipeline %q; cancel this job instead", errGateUnresumable, gateStep, existing.Agent)
+		}
+		nextStep = preset.Steps[gateIdx+1].Name
 	}
-	if gateIdx+1 >= len(preset.Steps) {
-		return tickets.Ticket{}, fmt.Errorf("%w: gate step %q has no following step in pipeline %q; cancel this job instead", errGateUnresumable, gateStep, existing.Agent)
-	}
-	nextStep := preset.Steps[gateIdx+1].Name
 	ticket, err := s.store.ApproveGate(ctx, id, by, reason, nextStep)
 	if err != nil {
 		return tickets.Ticket{}, err
@@ -683,6 +703,38 @@ func (s *Server) approveGate(ctx context.Context, id, by, reason string) (ticket
 		s.engine.UnpinBefore(ticket.ID, ticket.UpdatedAt)
 	}
 	return ticket, nil
+}
+
+// nextStepAfterLoopGate is the step a run resumes at after a gate inside a
+// loop: the gate's next sibling, the first child of the next iteration when
+// the gate closes an iteration, or the first step after the loop when the
+// gate closes its last iteration.
+func nextStepAfterLoopGate(preset factory.Preset, gateIdx int, gateStep string) (string, error) {
+	loopName, iteration, childName, _ := runner.ParseStepPath(gateStep)
+	step := preset.Steps[gateIdx]
+	if step.Name != loopName || step.Loop == nil || iteration < 1 || iteration > step.Loop.MaxIterations {
+		return "", fmt.Errorf("%w: gate step %q is no longer in pipeline %q; cancel this job instead", errGateUnresumable, gateStep, preset.Name)
+	}
+	childIdx := -1
+	for index, child := range step.Loop.Steps {
+		if child.Name == childName {
+			childIdx = index
+			break
+		}
+	}
+	if childIdx < 0 || step.Loop.Steps[childIdx].Gate == nil {
+		return "", fmt.Errorf("%w: step %q in pipeline %q is no longer a gate; cancel this job instead", errGateUnresumable, gateStep, preset.Name)
+	}
+	if childIdx+1 < len(step.Loop.Steps) {
+		return fmt.Sprintf("%s#%d:%s", loopName, iteration, step.Loop.Steps[childIdx+1].Name), nil
+	}
+	if iteration < step.Loop.MaxIterations {
+		return fmt.Sprintf("%s#%d:%s", loopName, iteration+1, step.Loop.Steps[0].Name), nil
+	}
+	if gateIdx+1 >= len(preset.Steps) {
+		return "", fmt.Errorf("%w: gate step %q has no following step in pipeline %q; cancel this job instead", errGateUnresumable, gateStep, preset.Name)
+	}
+	return preset.Steps[gateIdx+1].Name, nil
 }
 
 func (s *Server) denyGate(ctx context.Context, id, by, reason string) (tickets.Ticket, error) {
@@ -1232,29 +1284,63 @@ type presetStepView struct {
 	Run               string               `json:"run,omitempty"`
 	Gate              *runner.Gate         `json:"gate,omitempty"`
 	Trigger           *triggerView         `json:"trigger,omitempty"`
+	Loop              *presetStepLoopView  `json:"loop,omitempty"`
 	Scripts           []factory.StepScript `json:"scripts,omitempty"`
 	TimeoutMillis     int64                `json:"timeout_millis,omitempty"`
 	IdleTimeoutMillis int64                `json:"idle_timeout_millis,omitempty"`
 	Agents            []protocol.Agent     `json:"agents"`
 }
 
+// presetStepLoopView is the loop: block of a loop step: how often it repeats,
+// when it breaks, what happens on exhaustion, and its child steps.
+type presetStepLoopView struct {
+	MaxIterations int              `json:"max_iterations"`
+	BreakWhen     runner.LoopBreak `json:"break_when"`
+	OnExhaust     string           `json:"on_exhaust"`
+	Steps         []presetStepView `json:"steps"`
+}
+
 // stepView is one step and the agents it runs, with their harness and model.
 type stepView struct {
 	Name   string           `json:"name"`
+	Loop   *stepViewLoop    `json:"loop,omitempty"`
 	Agents []protocol.Agent `json:"agents"`
 }
 
+// stepViewLoop is the loop shape of a step: how often it repeats and its
+// child steps, so a job view can show iteration i/N.
+type stepViewLoop struct {
+	MaxIterations int        `json:"max_iterations"`
+	Steps         []stepView `json:"steps"`
+}
+
 func stepViews(loaded *factory.Factory, preset factory.Preset) []stepView {
-	steps := make([]stepView, 0, len(preset.Steps))
-	for _, step := range preset.Steps {
-		steps = append(steps, stepView{Name: step.Name, Agents: loaded.StepAgents(preset.EffectiveStep(step))})
+	return stepViewsFor(loaded, preset, preset.Steps)
+}
+
+// stepViewsFor builds the views of one step list, recursing into loop bodies
+// so a loop step carries its children.
+func stepViewsFor(loaded *factory.Factory, preset factory.Preset, steps []runner.Step) []stepView {
+	views := make([]stepView, 0, len(steps))
+	for _, step := range steps {
+		view := stepView{Name: step.Name, Agents: loaded.StepAgents(preset.EffectiveStep(step))}
+		if step.Loop != nil {
+			view.Loop = &stepViewLoop{MaxIterations: step.Loop.MaxIterations, Steps: stepViewsFor(loaded, preset, step.Loop.Steps)}
+		}
+		views = append(views, view)
 	}
-	return steps
+	return views
 }
 
 func presetStepViews(loaded *factory.Factory, preset factory.Preset) []presetStepView {
-	steps := make([]presetStepView, 0, len(preset.Steps))
-	for _, step := range preset.Steps {
+	return presetStepViewsFor(loaded, preset, preset.Steps)
+}
+
+// presetStepViewsFor builds the step views of one step list, recursing into
+// loop bodies so a loop step carries its children.
+func presetStepViewsFor(loaded *factory.Factory, preset factory.Preset, steps []runner.Step) []presetStepView {
+	views := make([]presetStepView, 0, len(steps))
+	for _, step := range steps {
 		effective := preset.EffectiveStep(step)
 		var trigger *triggerView
 		if effective.Trigger != nil {
@@ -1264,18 +1350,28 @@ func presetStepViews(loaded *factory.Factory, preset factory.Preset) []presetSte
 				Vars:     maps.Clone(effective.Trigger.Vars),
 			}
 		}
-		steps = append(steps, presetStepView{
+		var loop *presetStepLoopView
+		if effective.Loop != nil {
+			loop = &presetStepLoopView{
+				MaxIterations: effective.Loop.MaxIterations,
+				BreakWhen:     effective.Loop.BreakWhen,
+				OnExhaust:     effective.Loop.OnExhaust,
+				Steps:         presetStepViewsFor(loaded, preset, effective.Loop.Steps),
+			}
+		}
+		views = append(views, presetStepView{
 			Name:              step.Name,
 			Run:               strings.TrimRight(step.Run, "\n"),
 			Gate:              effective.Gate,
 			Trigger:           trigger,
+			Loop:              loop,
 			Scripts:           loaded.StepScripts(effective),
 			TimeoutMillis:     step.TimeoutMillis,
 			IdleTimeoutMillis: step.IdleTimeoutMillis,
 			Agents:            loaded.StepAgents(effective),
 		})
 	}
-	return steps
+	return views
 }
 
 func presetViews(loaded *factory.Factory) []presetView {

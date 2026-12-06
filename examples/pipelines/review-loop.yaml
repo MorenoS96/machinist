@@ -1,0 +1,32 @@
+# Iterative review loop: review the change, revise what the review found, and
+# repeat until the review's verdict is accepted, bounded by max_iterations.
+# Replaces the single review-then-revise pass of the shipped scripts with a
+# real loop: after every full iteration the runner reads review.json and ends
+# the loop early when its verdict is accepted. When the retries run out, the
+# job fails at the loop step (on_exhaust: fail).
+#
+# Copy this file to factory/pipelines/review-loop.yaml and run
+# `machinist reload`. It extends the default pipeline and inserts the loop
+# before publish, so it uses the shipped review and revise agents and
+# scripts.
+description: Review the change and revise it in a loop until the review accepts it, then open the pull request.
+extends: default
+
+steps:
+  - name: review-loop
+    before: publish
+    loop:
+      max_iterations: 5
+      break_when:
+        file: review.json # the control file the review writes
+        key: verdict # the top-level JSON field to compare
+        value: accepted # the value that ends the loop
+      on_exhaust: fail # fail the job, or continue past the loop
+      steps:
+        - name: review
+          timeout: 15m
+          run: review.sh
+
+        - name: revise
+          timeout: 15m
+          run: revise.sh

@@ -180,9 +180,12 @@ func stepEnvironment(options WorkspaceOptions, control string) ([]string, error)
 }
 
 // RunSteps runs the steps of a request in order in a prepared workspace. Each
-// step is a new process, and only the workspace carries over. The run ends at
-// the first step that exits non-zero or times out. No step can wait for a
-// person. The run timeout covers all steps together.
+// step is a new process, and only the workspace carries over. A loop step
+// repeats its children until the break condition is met or the retries are
+// exhausted; its executed children appear in the stages by step path
+// (loopName#i:childName). The run ends at the first step that exits non-zero
+// or times out. No step can wait for a person. The run timeout covers all
+// steps together.
 func RunSteps(ctx context.Context, request RunRequest, workspace Workspace, dataDirectory string) RunResult {
 	if !ValidRunID(request.RunID) {
 		return RunResult{State: StateFailed, Error: fmt.Sprintf("invalid run ID %q", request.RunID)}
@@ -195,28 +198,27 @@ func RunSteps(ctx context.Context, request RunRequest, workspace Workspace, data
 		return RunResult{State: StateFailed, Error: fmt.Sprintf("create run directory: %v", err)}
 	}
 	// Every step appends to one event log, so the sequence numbers stay
-	// continuous for the whole run.
+	// continuous for the whole run. The reserve is sized for the preset's
+	// steps; loop instances append lifecycle events beyond it, which the log
+	// always accepts.
 	log, err := newEventLogForSteps(filepath.Join(runDirectory, "events.jsonl"), len(request.Steps))
 	if err != nil {
 		return RunResult{State: StateFailed, Error: err.Error()}
 	}
 
 	output := RunResult{State: StateSucceeded}
-	results := make([]protocol.StageResult, len(request.Steps))
-	for index, step := range request.Steps {
-		kind := "step"
-		switch {
-		case step.Gate != nil:
-			kind = "gate"
-		case step.Trigger != nil:
-			kind = "trigger"
-		}
-		results[index] = protocol.StageResult{Name: step.Name, Kind: kind, State: protocol.StageSkipped}
-	}
+	// One entry per executed step instance, in run order. Loop steps
+	// contribute one entry per executed child; steps the run never reached
+	// stay skipped.
+	results := make([]protocol.StageResult, 0, len(request.Steps))
 	resumeIdx := -1
+	resumeIteration := 0
+	resumeChildIdx := -1
 	checkoutIdx := -1
 	if request.ResumeFromStep != "" {
-		resumeIdx = stepIndex(request.Steps, request.ResumeFromStep)
+		// A resume target is a bare step name or a loop step path
+		// (loopName#i:childName); a path resumes the loop at that point.
+		resumeIdx, resumeIteration, resumeChildIdx = resolveResumeStep(request.Steps, request.ResumeFromStep)
 		if resumeIdx < 0 {
 			_ = log.close()
 			return RunResult{State: StateFailed, Error: fmt.Sprintf("resume step %q is not in the preset", request.ResumeFromStep), Stages: results}
@@ -225,105 +227,83 @@ func RunSteps(ctx context.Context, request RunRequest, workspace Workspace, data
 	}
 	restored := false
 	deadline := time.Now().Add(time.Duration(request.TimeoutMillis) * time.Millisecond)
+	// stoppedAt is the first top-level step without a stage entry when the
+	// run ended before the end of the preset; the full length otherwise.
+	stoppedAt := len(request.Steps)
+runSteps:
 	for index, step := range request.Steps {
 		if resumeIdx >= 0 && index < resumeIdx && index != checkoutIdx {
-			results[index].Outcome = protocol.StageOutcomeResumed
+			results = append(results, skippedStep(step, protocol.StageOutcomeResumed))
 			continue
 		}
-		if resumeIdx >= 0 && index == resumeIdx && !restored {
+		if resumeIdx >= 0 && index == resumeIdx && !restored && resumeIteration == 0 {
+			// A path resume restores its checkpoint inside the loop, before
+			// the resumed child, not at the loop step.
 			if restoreErr := restoreCheckpoint(ctx, workspace, request.Checkpoint, log); restoreErr != nil {
 				output.State = StateFailed
 				output.FailedStep = step.Name
 				output.Error = fmt.Sprintf("restore checkpoint: %v", restoreErr)
-				break
+				break runSteps
 			}
 			restored = true
 		}
 		if step.Gate != nil {
-			entry := &results[index]
-			if errors.Is(ctx.Err(), context.Canceled) {
-				entry.State = string(StateCancelled)
-				entry.Error = "run cancelled"
-				output.State = StateCancelled
+			outcome := pauseAtGate(ctx, request, step, workspace, log)
+			results = append(results, outcome.entry)
+			if outcome.entry.State == string(StateWaiting) {
+				output.State = StateWaiting
+				output.GateStep = step.Name
+				output.GateDetails = outcome.details
+				output.Checkpoint = outcome.checkpoint
+				stoppedAt = index + 1
+				break runSteps
+			}
+			if outcome.entry.State != string(StateSucceeded) {
+				output.State = State(outcome.entry.State)
 				output.FailedStep = step.Name
-				output.Error = fmt.Sprintf("step %s: %s", step.Name, entry.Error)
-				break
+				output.Error = fmt.Sprintf("step %s: %s", step.Name, outcome.entry.Error)
+				stoppedAt = index + 1
+				break runSteps
 			}
-			_ = log.append("step.started", "", "name="+step.Name)
-			var details string
-			var extraFiles []string
-			if step.Gate.Details != "" {
-				if !protocol.ValidControlFileName(step.Gate.Details) {
-					entry.State = string(StateFailed)
-					entry.Error = fmt.Sprintf("invalid gate details filename %q", step.Gate.Details)
-					output.State = StateFailed
-					output.FailedStep = step.Name
-					output.Error = fmt.Sprintf("step %s: %s", step.Name, entry.Error)
-					break
-				}
-				var readErr error
-				details, readErr = readControlFile(workspace.Control, step.Gate.Details)
-				if readErr != nil {
-					entry.State = string(StateFailed)
-					entry.Error = fmt.Sprintf("read gate details %s: %v", step.Gate.Details, readErr)
-					output.State = StateFailed
-					output.FailedStep = step.Name
-					output.Error = fmt.Sprintf("step %s: %s", step.Name, entry.Error)
-					break
-				}
-				extraFiles = append(extraFiles, step.Gate.Details)
-			}
-			cp, cpErr := captureCheckpoint(workspace, request.Branch, request.BaseBranch, step.Name, extraFiles...)
-			if cpErr != nil {
-				entry.State = string(StateFailed)
-				if errors.Is(cpErr, errCheckpointTooLarge) {
-					entry.Error = fmt.Sprintf("cannot pause at gate %s: workspace checkpoint exceeds the %d MiB limit (%v)", step.Name, protocol.MaxPatchBytes>>20, cpErr)
-				} else {
-					entry.Error = fmt.Sprintf("cannot pause at gate %s: capture workspace checkpoint: %v", step.Name, cpErr)
-				}
-				output.State = StateFailed
-				output.FailedStep = step.Name
-				output.Error = fmt.Sprintf("step %s: %s", step.Name, entry.Error)
-				break
-			}
-			entry.State = protocol.StageWaiting
-			output.State = StateWaiting
-			output.GateStep = step.Name
-			output.GateDetails = details
-			output.Checkpoint = cp
-			break
+			continue
 		}
 		if step.Trigger != nil {
-			entry := &results[index]
-			if errors.Is(ctx.Err(), context.Canceled) {
-				entry.State = string(StateCancelled)
-				entry.Error = "run cancelled"
+			entry, trigger := triggerEntry(ctx, request, step, log)
+			results = append(results, entry)
+			if entry.State == string(StateCancelled) {
 				output.State = StateCancelled
 				output.FailedStep = step.Name
 				output.Error = fmt.Sprintf("step %s: %s", step.Name, entry.Error)
-				break
+				stoppedAt = index + 1
+				break runSteps
 			}
-			_ = log.append("step.started", "", "name="+step.Name)
-			intent := fmt.Sprintf("Trigger preset %s", step.Trigger.Preset)
-			if len(step.Trigger.Vars) > 0 {
-				parts := make([]string, 0, len(step.Trigger.Vars))
-				for _, k := range slices.Sorted(maps.Keys(step.Trigger.Vars)) {
-					parts = append(parts, fmt.Sprintf("%s=%s", k, step.Trigger.Vars[k]))
+			output.Triggers = append(output.Triggers, *trigger)
+			continue
+		}
+		if step.IsLoop() {
+			var resume *loopResume
+			if index == resumeIdx && resumeIteration > 0 {
+				resume = &loopResume{iteration: resumeIteration, childIdx: resumeChildIdx, checkpoint: request.Checkpoint}
+			}
+			loopOut := runLoopStep(ctx, request, step, index, workspace, dataDirectory, log, deadline, resume)
+			results = append(results, loopOut.entries...)
+			output.Triggers = append(output.Triggers, loopOut.triggers...)
+			if loopOut.stopped {
+				if loopOut.gate.entry.State == string(StateWaiting) {
+					output.State = StateWaiting
+					output.GateStep = loopOut.gate.entry.Name
+					output.GateDetails = loopOut.gate.details
+					output.Checkpoint = loopOut.gate.checkpoint
+				} else {
+					output.State = loopOut.state
+					output.FailedStep = loopOut.failedStep
+					output.Error = loopOut.errorText
+					output.Report = loopOut.report
+					output.Checkpoint = loopOut.checkpoint
 				}
-				intent += " (" + strings.Join(parts, ", ") + ")"
+				stoppedAt = index + 1
+				break runSteps
 			}
-			_ = log.appendOutput("stdout", []byte(intent+"\n"))
-			_ = log.append("step.trigger", "", intent)
-			var vars map[string]string
-			if len(step.Trigger.Vars) > 0 {
-				vars = maps.Clone(step.Trigger.Vars)
-			}
-			output.Triggers = append(output.Triggers, protocol.TriggerRequest{
-				Step:   step.Name,
-				Preset: step.Trigger.Preset,
-				Vars:   vars,
-			})
-			entry.State = string(StateSucceeded)
 			continue
 		}
 		workspace.Environment = freshToken(ctx, request, workspace.Environment)
@@ -333,13 +313,9 @@ func RunSteps(ctx context.Context, request RunRequest, workspace Workspace, data
 		if result.State == "" {
 			result.State = StateFailed
 		}
-		entry := &results[index]
-		entry.State = string(result.State)
-		entry.DurationMillis = result.DurationMillis
-		stepUsage(workspace.Control, entry)
+		entry := protocol.StageResult{Name: step.Name, Kind: "step", State: string(result.State), DurationMillis: result.DurationMillis}
+		stepUsage(workspace.Control, &entry)
 		if result.State != StateSucceeded {
-			output.State = result.State
-			output.FailedStep = step.Name
 			if err != nil {
 				entry.Error = err.Error()
 			}
@@ -347,6 +323,9 @@ func RunSteps(ctx context.Context, request RunRequest, workspace Workspace, data
 			if said := stderr.String(); said != "" && result.State == StateFailed {
 				entry.Error = strings.TrimPrefix(entry.Error+": "+said, ": ")
 			}
+			results = append(results, entry)
+			output.State = result.State
+			output.FailedStep = step.Name
 			output.Error = fmt.Sprintf("step %s: %s", step.Name, entry.Error)
 			// Keep an explanation the failing step left in result.md.
 			if result.State == StateFailed || result.State == StateTimedOut {
@@ -359,17 +338,25 @@ func RunSteps(ctx context.Context, request RunRequest, workspace Workspace, data
 					}
 				}
 			}
-			break
+			stoppedAt = index + 1
+			break runSteps
 		}
-		if resumeIdx >= 0 && index == checkoutIdx && index < resumeIdx && !restored {
+		results = append(results, entry)
+		if resumeIdx >= 0 && index == checkoutIdx && index < resumeIdx && !restored && resumeIteration == 0 {
+			// A path resume restores its checkpoint inside the loop, before
+			// the resumed child.
 			if restoreErr := restoreCheckpoint(ctx, workspace, request.Checkpoint, log); restoreErr != nil {
 				output.State = StateFailed
 				output.FailedStep = request.Steps[resumeIdx].Name
 				output.Error = fmt.Sprintf("restore checkpoint: %v", restoreErr)
-				break
+				stoppedAt = index + 1
+				break runSteps
 			}
 			restored = true
 		}
+	}
+	for j := stoppedAt; j < len(request.Steps); j++ {
+		results = append(results, skippedStep(request.Steps[j], ""))
 	}
 	if output.State == StateSucceeded && output.Report == nil {
 		output.Report, err = finalReport(workspace.Control)
@@ -386,6 +373,103 @@ func RunSteps(ctx context.Context, request RunRequest, workspace Workspace, data
 		output.Ship = handedOver(workspace.Control)
 	}
 	return output
+}
+
+// skippedStep is the stage entry of a step the run never reached. outcome is
+// StageOutcomeResumed when the run resumed past it.
+func skippedStep(step Step, outcome string) protocol.StageResult {
+	kind := "step"
+	switch {
+	case step.Gate != nil:
+		kind = "gate"
+	case step.Trigger != nil:
+		kind = "trigger"
+	}
+	return protocol.StageResult{Name: step.Name, Kind: kind, State: protocol.StageSkipped, Outcome: outcome}
+}
+
+// gateOutcome is what a gate step produced: its stage entry, and on a pause
+// the details file body and the captured checkpoint.
+type gateOutcome struct {
+	entry      protocol.StageResult
+	details    string
+	checkpoint *protocol.Checkpoint
+}
+
+// pauseAtGate runs one gate step: it checks cancellation, logs the start,
+// reads the gate's details file, and captures a checkpoint so the run can
+// resume at the gate. step.Name is the gate's display name, a step path when
+// the gate is a loop child. A cancelled or broken gate fails the entry.
+func pauseAtGate(ctx context.Context, request RunRequest, step Step, workspace Workspace, log *eventLog) gateOutcome {
+	out := gateOutcome{entry: protocol.StageResult{Name: step.Name, Kind: "gate"}}
+	if errors.Is(ctx.Err(), context.Canceled) {
+		out.entry.State = string(StateCancelled)
+		out.entry.Error = "run cancelled"
+		return out
+	}
+	_ = log.append("step.started", "", "name="+step.Name)
+	var extraFiles []string
+	if step.Gate.Details != "" {
+		if !protocol.ValidControlFileName(step.Gate.Details) {
+			out.entry.State = string(StateFailed)
+			out.entry.Error = fmt.Sprintf("invalid gate details filename %q", step.Gate.Details)
+			return out
+		}
+		var readErr error
+		out.details, readErr = readControlFile(workspace.Control, step.Gate.Details)
+		if readErr != nil {
+			out.entry.State = string(StateFailed)
+			out.entry.Error = fmt.Sprintf("read gate details %s: %v", step.Gate.Details, readErr)
+			return out
+		}
+		extraFiles = append(extraFiles, step.Gate.Details)
+	}
+	cp, cpErr := captureCheckpoint(workspace, request.Branch, request.BaseBranch, step.Name, extraFiles...)
+	if cpErr != nil {
+		out.entry.State = string(StateFailed)
+		if errors.Is(cpErr, errCheckpointTooLarge) {
+			out.entry.Error = fmt.Sprintf("cannot pause at gate %s: workspace checkpoint exceeds the %d MiB limit (%v)", step.Name, protocol.MaxPatchBytes>>20, cpErr)
+		} else {
+			out.entry.Error = fmt.Sprintf("cannot pause at gate %s: capture workspace checkpoint: %v", step.Name, cpErr)
+		}
+		return out
+	}
+	out.entry.State = protocol.StageWaiting
+	out.checkpoint = cp
+	return out
+}
+
+// triggerEntry runs one trigger step and returns its stage entry and the
+// trigger request it recorded, or a nil request when the run was cancelled
+// before the trigger fired.
+func triggerEntry(ctx context.Context, request RunRequest, step Step, log *eventLog) (protocol.StageResult, *protocol.TriggerRequest) {
+	entry := protocol.StageResult{Name: step.Name, Kind: "trigger"}
+	if errors.Is(ctx.Err(), context.Canceled) {
+		entry.State = string(StateCancelled)
+		entry.Error = "run cancelled"
+		return entry, nil
+	}
+	_ = log.append("step.started", "", "name="+step.Name)
+	intent := fmt.Sprintf("Trigger preset %s", step.Trigger.Preset)
+	if len(step.Trigger.Vars) > 0 {
+		parts := make([]string, 0, len(step.Trigger.Vars))
+		for _, k := range slices.Sorted(maps.Keys(step.Trigger.Vars)) {
+			parts = append(parts, fmt.Sprintf("%s=%s", k, step.Trigger.Vars[k]))
+		}
+		intent += " (" + strings.Join(parts, ", ") + ")"
+	}
+	_ = log.appendOutput("stdout", []byte(intent+"\n"))
+	_ = log.append("step.trigger", "", intent)
+	var vars map[string]string
+	if len(step.Trigger.Vars) > 0 {
+		vars = maps.Clone(step.Trigger.Vars)
+	}
+	entry.State = string(StateSucceeded)
+	return entry, &protocol.TriggerRequest{
+		Step:   step.Name,
+		Preset: step.Trigger.Preset,
+		Vars:   vars,
+	}
 }
 
 // handedOver is the pull request a step handed to the control plane in
