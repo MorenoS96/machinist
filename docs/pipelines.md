@@ -20,6 +20,7 @@ Pick the closest match and copy it into `factory/pipelines/`:
 | [`staged-deploy.yaml`](../examples/pipelines/staged-deploy.yaml) | Staged rollouts with isolated deploy credentials | `runs_on: [deploy]`, `inputs:`, `MACHINIST_MERGE_SHA`, `gate:` | Your `deploy.sh` and `smoke-test.sh` in `factory/scripts/` |
 | [`release-cut.yaml`](../examples/pipelines/release-cut.yaml) | Parameterized release cuts with downstream handoff | Required & optional `inputs:`, `gate:`, `trigger:` step | Copy [`staged-deploy.yaml`](../examples/pipelines/staged-deploy.yaml) too |
 | [`pr-only-observe.yaml`](../examples/pipelines/pr-only-observe.yaml) | High-sensitivity repos or trial runs that never auto-merge | `extends: default`, step `run:` override (`MACHINIST_AUTO_MERGE=false`) | None |
+| [`review-loop.yaml`](../examples/pipelines/review-loop.yaml) | Review and revise until the review accepts, bounded | `extends: default`, `loop:` step with `break_when` and `on_exhaust` | None (uses the shipped review/revise agents and scripts) |
 
 See [Factory files](factory.md) for the full pipeline syntax and rules, and
 [Merge policies](merge-policies.md) for tuning `.machinist/merge-policy.md`.
@@ -104,6 +105,39 @@ is enabled globally in `config.yaml`, jobs on this pipeline:
 Use this recipe for sensitive repositories, new team rollouts, or when you want observe mode
 per job instead of turning off `github.auto_merge` globally. If you do not want merge-gate
 evaluation or comments at all, define a pipeline whose steps end at `publish`.
+
+## Iterative review loop
+
+**File:** [`examples/pipelines/review-loop.yaml`](../examples/pipelines/review-loop.yaml)
+
+Replaces the single review-then-revise pass with a real loop: a `loop:` step repeats its child
+steps up to `max_iterations` times, ending early when the break condition is met. After every
+full iteration the runner reads `review.json` (written by the shipped `review.sh`) and ends the
+loop when its `verdict` is `accepted`:
+
+```yaml
+steps:
+  - name: review-loop
+    before: publish
+    loop:
+      max_iterations: 5
+      break_when:
+        file: review.json
+        key: verdict
+        value: accepted
+      on_exhaust: fail
+      steps:
+        - { name: review, run: review.sh }
+        - { name: revise, run: revise.sh }
+```
+
+`break_when` is optional and defaults to `review.json` / `verdict` / `accepted`, so any step can
+write its own control file, JSON key, and token to end the loop. `on_exhaust` decides what happens
+when the retries run out without a break: `fail` (the default) fails the job at the loop step,
+`continue` runs the steps after the loop. Any step kind is allowed inside a loop, including
+gates and triggers; a gate inside a loop pauses the job like any other, and approving it resumes
+at the right point of the right iteration. See
+[Loop steps](factory.md#loop-steps) for the full rules.
 
 ## Installing and reloading recipes
 

@@ -38,14 +38,16 @@ Decisions locked with the user (2026-06-24 session):
 
 ## Status
 
-- [x] **Slice 1 — schema + parser** (this branch, uncommitted at time of writing)
-- [ ] **Slice 2 — runner execution**
-- [ ] **Slice 3 — gate/resume by step path**
-- [ ] **Slice 4 — API + MCP job views**
-- [ ] **Slice 5 — web UI (editor, round-trip, job rendering)**
-- [ ] **Slice 6 — docs** (`docs/pipelines.md` recipe; drop the "no loops"
-      line in `docs/factory.md`; workspace `~/Projects/machinist-workspace`
-      example pipeline)
+- [x] **Slice 1 — schema + parser**
+- [x] **Slice 2 — runner execution**
+- [x] **Slice 3 — gate/resume by step path**
+- [x] **Slice 4 — API + MCP job views**
+- [x] **Slice 5 — web UI (editor, round-trip, job rendering)**
+- [x] **Slice 6 — docs** (`docs/pipelines.md` recipe +
+      `examples/pipelines/review-loop.yaml`; "no loops" line replaced in
+      `docs/factory.md`). The workspace `~/Projects/machinist-workspace`
+      example pipeline is a separate repo — not done from this branch; do it
+      there. The sandbox end-to-end run is also outstanding.
 - [ ] Rebuild + deploy: `cd internal/controlplane/web && npm run build`,
       `go build -o bin/machinist ./cmd/machinist`,
       `cp bin/machinist ~/.local/bin/machinist` (plane must be stopped),
