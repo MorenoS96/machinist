@@ -361,13 +361,17 @@ func buildChildSteps(preset []stepView, child tickets.Ticket, runs []tickets.Run
 		}
 	}
 
-	planned := make(map[string]bool, len(preset))
-	for _, step := range preset {
-		planned[step.Name] = true
+	planned := func(name string) bool {
+		for _, step := range preset {
+			if name == step.Name || strings.HasPrefix(name, step.Name+"#") {
+				return true
+			}
+		}
+		return false
 	}
 	allInPreset := true
 	for _, name := range order {
-		if !planned[name] {
+		if !planned(name) {
 			allInPreset = false
 			break
 		}
@@ -389,7 +393,17 @@ func buildChildSteps(preset []stepView, child tickets.Ticket, runs []tickets.Run
 	for _, step := range preset {
 		if existing, ok := seen[step.Name]; ok {
 			steps = append(steps, existing)
-		} else {
+			continue
+		}
+		// A loop step ran as its children's step paths; show them in place.
+		appended := false
+		for _, name := range order {
+			if strings.HasPrefix(name, step.Name+"#") {
+				steps = append(steps, seen[name])
+				appended = true
+			}
+		}
+		if !appended {
 			steps = append(steps, childStepView{Name: step.Name, State: unreached})
 		}
 	}
@@ -1270,10 +1284,20 @@ type presetStepView struct {
 	Run               string               `json:"run,omitempty"`
 	Gate              *runner.Gate         `json:"gate,omitempty"`
 	Trigger           *triggerView         `json:"trigger,omitempty"`
+	Loop              *presetStepLoopView  `json:"loop,omitempty"`
 	Scripts           []factory.StepScript `json:"scripts,omitempty"`
 	TimeoutMillis     int64                `json:"timeout_millis,omitempty"`
 	IdleTimeoutMillis int64                `json:"idle_timeout_millis,omitempty"`
 	Agents            []protocol.Agent     `json:"agents"`
+}
+
+// presetStepLoopView is the loop: block of a loop step: how often it repeats,
+// when it breaks, what happens on exhaustion, and its child steps.
+type presetStepLoopView struct {
+	MaxIterations int              `json:"max_iterations"`
+	BreakWhen     runner.LoopBreak `json:"break_when"`
+	OnExhaust     string           `json:"on_exhaust"`
+	Steps         []presetStepView `json:"steps"`
 }
 
 // stepView is one step and the agents it runs, with their harness and model.
@@ -1291,8 +1315,14 @@ func stepViews(loaded *factory.Factory, preset factory.Preset) []stepView {
 }
 
 func presetStepViews(loaded *factory.Factory, preset factory.Preset) []presetStepView {
-	steps := make([]presetStepView, 0, len(preset.Steps))
-	for _, step := range preset.Steps {
+	return presetStepViewsFor(loaded, preset, preset.Steps)
+}
+
+// presetStepViewsFor builds the step views of one step list, recursing into
+// loop bodies so a loop step carries its children.
+func presetStepViewsFor(loaded *factory.Factory, preset factory.Preset, steps []runner.Step) []presetStepView {
+	views := make([]presetStepView, 0, len(steps))
+	for _, step := range steps {
 		effective := preset.EffectiveStep(step)
 		var trigger *triggerView
 		if effective.Trigger != nil {
@@ -1302,18 +1332,28 @@ func presetStepViews(loaded *factory.Factory, preset factory.Preset) []presetSte
 				Vars:     maps.Clone(effective.Trigger.Vars),
 			}
 		}
-		steps = append(steps, presetStepView{
+		var loop *presetStepLoopView
+		if effective.Loop != nil {
+			loop = &presetStepLoopView{
+				MaxIterations: effective.Loop.MaxIterations,
+				BreakWhen:     effective.Loop.BreakWhen,
+				OnExhaust:     effective.Loop.OnExhaust,
+				Steps:         presetStepViewsFor(loaded, preset, effective.Loop.Steps),
+			}
+		}
+		views = append(views, presetStepView{
 			Name:              step.Name,
 			Run:               strings.TrimRight(step.Run, "\n"),
 			Gate:              effective.Gate,
 			Trigger:           trigger,
+			Loop:              loop,
 			Scripts:           loaded.StepScripts(effective),
 			TimeoutMillis:     step.TimeoutMillis,
 			IdleTimeoutMillis: step.IdleTimeoutMillis,
 			Agents:            loaded.StepAgents(effective),
 		})
 	}
-	return steps
+	return views
 }
 
 func presetViews(loaded *factory.Factory) []presetView {
