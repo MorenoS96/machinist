@@ -93,6 +93,20 @@ func TestCreateTicketIsIdempotentBySourceKey(t *testing.T) {
 	}
 }
 
+func TestTicketKeepsItsDependsOn(t *testing.T) {
+	store := openStore(t)
+	dep := createTicket(t, store, "dep:1")
+	req := request("run:child")
+	req.DependsOn = dep.ID
+	ticket, created, err := store.CreateTicket(t.Context(), req)
+	if err != nil || !created {
+		t.Fatalf("created = %v, err = %v", created, err)
+	}
+	if got := reload(t, store, ticket.ID); got.DependsOn != dep.ID {
+		t.Fatalf("DependsOn = %q, want %q", got.DependsOn, dep.ID)
+	}
+}
+
 func TestOneActiveTicketPerIssueAndAcknowledgement(t *testing.T) {
 	store := openStore(t)
 	withIssue := request("api:1")
