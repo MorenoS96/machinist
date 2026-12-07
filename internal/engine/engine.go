@@ -439,6 +439,21 @@ func EffectiveRunsOn(preset factory.Preset, ticketRunsOn []string) []string {
 	return preset.RunsOn
 }
 
+// dependencyLanded reports whether a job's dependency has finished: done,
+// with its pull request merged when it had one. A dependency that is gone or
+// never existed does not block. Jobs are only claimed once this holds, so a
+// queued job with an unfinished dependency simply waits for a runner.
+func (e *Engine) dependencyLanded(ctx context.Context, ticket tickets.Ticket) bool {
+	if ticket.DependsOn == "" {
+		return true
+	}
+	dep, err := e.Store.Ticket(ctx, ticket.DependsOn)
+	if err != nil {
+		return true
+	}
+	return dep.State == tickets.StateDone && (dep.PRNumber == 0 || dep.PRState == tickets.PRMerged)
+}
+
 // Assign gives the oldest queued run for these harnesses and labels to a runner.
 // It returns nil when there is no work.
 //
@@ -451,6 +466,9 @@ func (e *Engine) Assign(ctx context.Context, runnerName string, harnesses, label
 	pinned := maps.Clone(e.pinned)
 	e.mu.RUnlock()
 	accept := func(ticket tickets.Ticket) bool {
+		if !e.dependencyLanded(ctx, ticket) {
+			return false
+		}
 		cfg := current
 		if pin, ok := pinned[ticket.ID]; ok && pin.updatedAt.Equal(ticket.UpdatedAt) {
 			cfg = pin.config

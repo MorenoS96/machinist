@@ -1,0 +1,85 @@
+package engine
+
+import (
+	"testing"
+	"time"
+
+	"github.com/owainlewis/machinist/internal/tickets"
+)
+
+func newDepTicket(t *testing.T, e *Engine, dependsOn string) tickets.Ticket {
+	t.Helper()
+	ticket, _, err := e.Store.CreateTicket(t.Context(), tickets.NewTicket{
+		Source: "api", Repo: "owner/repo", Title: "Title", Body: "THE REQUEST",
+		Agent: "default", CreatedBy: "alice", SourceKey: "key:" + t.Name() + ":child", DependsOn: dependsOn,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return ticket
+}
+
+func TestAJobWaitsForItsDependencyToMerge(t *testing.T) {
+	e := newEngine(t)
+	github := &githubPRs{pr: PR{Number: 42}}
+	e.FindPR = github.find
+	dep := newTicket(t, e, "api")
+	child := newDepTicket(t, e, dep.ID)
+
+	// The dependency is claimed and runs; the child stays queued.
+	if err := e.Tick(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	request, err := e.Assign(t.Context(), "runner-1", []string{"steps"}, nil, false)
+	if err != nil || request == nil || request.TicketID != dep.ID {
+		t.Fatalf("request = %v, err = %v; want the dependency claimed first", request, err)
+	}
+	if err := e.Complete(t.Context(), request.RunID, succeed("pr_ready", "Opened")); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.Tick(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if request, err = e.Assign(t.Context(), "runner-1", []string{"steps"}, nil, false); err != nil || request != nil {
+		t.Fatalf("request = %v, err = %v; want the child blocked while its dependency's PR is open", request, err)
+	}
+
+	// The dependency's PR merges, and the child becomes claimable.
+	github.pr = PR{Number: 42, Merged: true, ChangedAt: time.Date(2026, 11, 20, 10, 30, 0, 0, time.UTC)}
+	if err := e.CheckPRs(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if got := ticketOf(t, e, dep.ID); got.State != tickets.StateDone || got.PRState != tickets.PRMerged {
+		t.Fatalf("dependency = %+v", got)
+	}
+	request, err = e.Assign(t.Context(), "runner-1", []string{"steps"}, nil, false)
+	if err != nil || request == nil || request.TicketID != child.ID {
+		t.Fatalf("request = %v, err = %v; want the child claimed after its dependency merged", request, err)
+	}
+}
+
+func TestAJobWaitsOnlyForADependencyWithoutAPullRequest(t *testing.T) {
+	e := newEngine(t)
+	dep := newTicket(t, e, "api")
+	child := newDepTicket(t, e, dep.ID)
+	if err := e.Tick(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	request, err := e.Assign(t.Context(), "runner-1", []string{"steps"}, nil, false)
+	if err != nil || request == nil || request.TicketID != dep.ID {
+		t.Fatalf("request = %v, err = %v", request, err)
+	}
+	if err := e.Complete(t.Context(), request.RunID, succeed("no_change", "Nothing to do")); err != nil {
+		t.Fatal(err)
+	}
+	if got := ticketOf(t, e, dep.ID); got.State != tickets.StateDone || got.PRNumber != 0 {
+		t.Fatalf("dependency = %+v", got)
+	}
+	if err := e.Tick(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	request, err = e.Assign(t.Context(), "runner-1", []string{"steps"}, nil, false)
+	if err != nil || request == nil || request.TicketID != child.ID {
+		t.Fatalf("request = %v, err = %v; want the child claimed after a dependency that ended without a PR", request, err)
+	}
+}
