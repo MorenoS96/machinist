@@ -79,12 +79,41 @@ func TestRunRejectsBadRequests(t *testing.T) {
 		"other repo":     func(r *sources.RunRequest) { r.Vars["repo"] = "owner/other" },
 		"unknown var":    func(r *sources.RunRequest) { r.Vars["branch"] = "main" },
 		"no prompt":      func(r *sources.RunRequest) { r.Prompt = "  \n" },
+		"unknown dep":    func(r *sources.RunRequest) { r.DependsOn = "missing-job" },
 	} {
 		request := runRequest("k")
 		change(&request)
 		if response, body := f.call(t, http.MethodPost, "/machinist/run", f.token, request); response.StatusCode != http.StatusBadRequest {
 			t.Fatalf("%s: status = %d: %s", name, response.StatusCode, body)
 		}
+	}
+}
+
+func TestRunDependsOnWaitsForAnotherJob(t *testing.T) {
+	f := newFixture(t)
+	f.connect(t)
+	dep := f.run(t, "dep-job")
+
+	request := runRequest("child-by-key")
+	request.DependsOn = "dep-job"
+	response, body := f.call(t, http.MethodPost, "/machinist/run", f.token, request)
+	if response.StatusCode != http.StatusCreated {
+		t.Fatalf("status = %d: %s", response.StatusCode, body)
+	}
+	if got := decodeJob(t, body); got.DependsOn != dep.ID || got.State != JobQueued {
+		t.Fatalf("job = %+v, want depends_on %q queued", got, dep.ID)
+	}
+
+	request = runRequest("child-by-id")
+	request.DependsOn = dep.ID
+	if response, body = f.call(t, http.MethodPost, "/machinist/run", f.token, request); response.StatusCode != http.StatusCreated || decodeJob(t, body).DependsOn != dep.ID {
+		t.Fatalf("status = %d: %s", response.StatusCode, body)
+	}
+
+	request = runRequest("self")
+	request.DependsOn = "self"
+	if response, body = f.call(t, http.MethodPost, "/machinist/run", f.token, request); response.StatusCode != http.StatusBadRequest {
+		t.Fatalf("self dependency: status = %d: %s", response.StatusCode, body)
 	}
 }
 
