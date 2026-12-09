@@ -202,6 +202,13 @@ func TestJobShowsKeyProgressTokensAndCost(t *testing.T) {
 	}
 
 	tokens, cost := int64(1200), 0.42
+	// The job view shows pr_ready as done; a seeded pull request keeps the
+	// no-PR run from ending failed under the silent-success fix.
+	ticket, err := f.store.Ticket(t.Context(), created.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.github.SetBranchPR(ticket.Branch(), 7, "OPEN", false)
 	completion := protocol.Completion{State: tickets.RunSucceeded, Tokens: &tokens, Cost: &cost, Report: &protocol.Report{Outcome: "no_change", Summary: "Done"}}
 	if response, body := f.call(t, http.MethodPost, "/api/v1/runs/"+run.RunID+"/complete", f.token, completion); response.StatusCode != http.StatusNoContent {
 		t.Fatalf("complete = %d: %s", response.StatusCode, body)

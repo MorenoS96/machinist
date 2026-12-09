@@ -100,12 +100,20 @@ func TestHeartbeatEventsCompleteLifecycle(t *testing.T) {
 		t.Fatalf("events = %d: %s", response.StatusCode, body)
 	}
 
+	// A seeded pull request keeps the run out of the new no-op failure; the
+	// lifecycle assertion is about the run ending, and pr_ready is an ended
+	// state that a second complete must conflict on.
+	ticket, err := f.store.Ticket(t.Context(), run.TicketID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.github.SetBranchPR(ticket.Branch(), 7, "OPEN", false)
 	completion := protocol.Completion{State: tickets.RunSucceeded, Report: &protocol.Report{Outcome: "no_change", Summary: "Done"}}
 	response, body = f.call(t, http.MethodPost, path+"/complete", f.token, completion)
 	if response.StatusCode != http.StatusNoContent {
 		t.Fatalf("complete = %d: %s", response.StatusCode, body)
 	}
-	assertTicketState(t, f, run, tickets.StateDone)
+	assertTicketState(t, f, run, tickets.StatePRReady)
 
 	for _, suffix := range []string{"/heartbeat", "/complete"} {
 		response, body = f.call(t, http.MethodPost, path+suffix, f.token, completion)

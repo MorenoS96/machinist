@@ -1355,23 +1355,30 @@ func decide(status string, report *protocol.Report, reason string, pr *PR) ticke
 			transition.Message = "Reported a PR but none is open for this branch."
 		}
 	case protocol.OutcomeNoChange:
-		// A step that opened a pull request and left it for a person reports
-		// nothing more: the open pull request is what makes the job pr_ready.
-		// The runner cannot tell what became of the pull request, so the
-		// report is labelled with what the job reached.
-		transition.State, transition.Message = tickets.StateDone, report.Summary
+		// A run that reports no change has landed nothing unless a pull
+		// request proves otherwise. An open one makes the job pr_ready: the
+		// runner cannot tell what became of the pull request, so the report
+		// is labelled with what the job reached. A merged one is the rerun
+		// case where the work already landed. With no pull request at all the
+		// job ends failed: a done job with pr_number null is the silent
+		// success that hides an agent that committed nothing.
 		if pr != nil && !pr.Closed && !pr.Merged {
-			transition.State = tickets.StatePRReady
+			transition.State, transition.Message = tickets.StatePRReady, report.Summary
 			transition.Report = protocol.OutcomePRReady + ": " + report.Summary
+			return transition
 		}
 		if pr != nil && pr.Merged {
+			transition.State, transition.Message = tickets.StateDone, report.Summary
 			transition.Report = "merged: " + report.Summary
 			at := pr.ChangedAt
 			if at.IsZero() {
 				at = time.Now()
 			}
 			transition.MergedAt = &at
+			return transition
 		}
+		transition.State = tickets.StateFailed
+		transition.Message = "The run reported no change and no pull request is attached: nothing landed, so the job is not done. If the work was genuinely not needed, cancel the job; otherwise rerun it with a brief that names the deliverable."
 	default:
 		transition.State, transition.Message = tickets.StateFailed, report.Summary
 	}

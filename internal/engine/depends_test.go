@@ -58,7 +58,10 @@ func TestAJobWaitsForItsDependencyToMerge(t *testing.T) {
 	}
 }
 
-func TestAJobWaitsOnlyForADependencyWithoutAPullRequest(t *testing.T) {
+func TestAChildWaitsWhenItsDependencyProducedNothing(t *testing.T) {
+	// A dependency that committed nothing ends failed (see
+	// TestNoOpJobCannotEndDone), and a failed dependency keeps its child
+	// queued: a person reruns the dependency or cancels the child.
 	e := newEngine(t)
 	dep := newTicket(t, e, "api")
 	child := newDepTicket(t, e, dep.ID)
@@ -72,14 +75,14 @@ func TestAJobWaitsOnlyForADependencyWithoutAPullRequest(t *testing.T) {
 	if err := e.Complete(t.Context(), request.RunID, succeed("no_change", "Nothing to do")); err != nil {
 		t.Fatal(err)
 	}
-	if got := ticketOf(t, e, dep.ID); got.State != tickets.StateDone || got.PRNumber != 0 {
+	if got := ticketOf(t, e, dep.ID); got.State != tickets.StateFailed || got.PRNumber != 0 {
 		t.Fatalf("dependency = %+v", got)
 	}
 	if err := e.Tick(t.Context()); err != nil {
 		t.Fatal(err)
 	}
 	request, err = e.Assign(t.Context(), "runner-1", []string{"steps"}, nil, false)
-	if err != nil || request == nil || request.TicketID != child.ID {
-		t.Fatalf("request = %v, err = %v; want the child claimed after a dependency that ended without a PR", request, err)
+	if err != nil || (request != nil && request.TicketID == child.ID) {
+		t.Fatalf("request = %v, err = %v; want the child NOT claimed after a dependency that produced nothing", request, err)
 	}
 }
