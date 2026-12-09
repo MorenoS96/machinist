@@ -487,6 +487,34 @@ func TestLeasesRenewExpireAndAskRunnersToStop(t *testing.T) {
 	}
 }
 
+func TestInterruptRunEndsARunningRunOnlyOnce(t *testing.T) {
+	store := openStore(t)
+	ticket := createTicket(t, store, "api:1")
+	claim := claimRun(t, store, ticket)
+	interrupted, err := store.InterruptRun(t.Context(), claim.Run.ID)
+	if err != nil || !interrupted {
+		t.Fatalf("InterruptRun = (%v, %v), want (true, nil)", interrupted, err)
+	}
+	if run, _ := store.Run(t.Context(), claim.Run.ID); run.Status != RunInterrupted {
+		t.Fatalf("status = %s, want %s", run.Status, RunInterrupted)
+	}
+	if interrupted, err := store.InterruptRun(t.Context(), claim.Run.ID); err != nil || interrupted {
+		t.Fatalf("second InterruptRun = (%v, %v), want (false, nil)", interrupted, err)
+	}
+	if _, err := store.InterruptRun(t.Context(), "run_unknown"); err != nil {
+		t.Fatalf("unknown run: %v", err)
+	}
+	// An ended run is left alone.
+	ticket2 := createTicket(t, store, "api:2")
+	claim2 := claimRun(t, store, ticket2)
+	if _, _, err := store.CompleteRun(t.Context(), RunCompletion{RunID: claim2.Run.ID, Status: RunSucceeded}, completeTo(StateDone)); err != nil {
+		t.Fatal(err)
+	}
+	if interrupted, err := store.InterruptRun(t.Context(), claim2.Run.ID); err != nil || interrupted {
+		t.Fatalf("InterruptRun on ended run = (%v, %v), want (false, nil)", interrupted, err)
+	}
+}
+
 func TestHeartbeatTellsRunnerToStopAfterCancel(t *testing.T) {
 	store := openStore(t)
 	ticket := createTicket(t, store, "api:1")

@@ -2357,6 +2357,19 @@ func (s *Store) ExpireLeases(ctx context.Context) (int64, error) {
 	return result.RowsAffected()
 }
 
+// InterruptRun ends a running run as interrupted, as when its runner died
+// mid-run and reports nothing. It reports whether this call interrupted the
+// run; a run that already ended is left alone. The ticket keeps its state, so
+// the engine queues a fresh run for it on the next tick.
+func (s *Store) InterruptRun(ctx context.Context, runID string) (bool, error) {
+	result, err := s.q().ExecContext(ctx, `UPDATE runs SET status=?,ended_at=? WHERE id=? AND status=?`, RunInterrupted, stamp(s.now()), runID, RunRunning)
+	if err != nil {
+		return false, err
+	}
+	affected, err := result.RowsAffected()
+	return affected > 0, err
+}
+
 // CompleteRun records a run's end. For an agent run on a working ticket, decide
 // picks the next state. Input that arrived during the run returns a ticket with
 // an open pull request to working. It returns the updated ticket and true when
