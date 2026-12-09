@@ -169,6 +169,48 @@ func TestHeartbeatTellsRunnerToCancel(t *testing.T) {
 
 // An operator can remove a runner that is offline and idle, such as an old
 // laptop, but not one that is online or still holds a running job.
+func TestInterruptRunEndsRunAndTheJobQueuesAFreshOne(t *testing.T) {
+	f := newFixture(t)
+	run := f.queueRun(t)
+	path := "/api/v1/runs/" + run.RunID
+
+	response, body := f.call(t, http.MethodPost, path+"/interrupt", f.token, struct{}{})
+	if response.StatusCode != http.StatusNoContent {
+		t.Fatalf("interrupt = %d: %s", response.StatusCode, body)
+	}
+	if got, err := f.store.Run(t.Context(), run.RunID); err != nil || got.Status != tickets.RunInterrupted {
+		t.Fatalf("run = %+v, err = %v, want %s", got, err, tickets.RunInterrupted)
+	}
+	// The job is still working, so the next tick queues a fresh run for it.
+	if err := f.server.engine.Tick(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	response, body = f.call(t, http.MethodPost, "/api/v1/runners/poll", f.token, protocol.PollRequest{Harnesses: []string{protocol.StepsHarness}})
+	if response.StatusCode != http.StatusOK {
+		t.Fatalf("poll after interrupt = %d: %s", response.StatusCode, body)
+	}
+	var next runner.RunRequest
+	if err := json.Unmarshal(body, &next); err != nil || next.RunID == "" || next.RunID == run.RunID {
+		t.Fatalf("next run = %+v (%v), want a fresh run", next, err)
+	}
+	// Interrupting an ended run is a no-op, not an error.
+	if response, body := f.call(t, http.MethodPost, path+"/interrupt", f.token, struct{}{}); response.StatusCode != http.StatusNoContent {
+		t.Fatalf("second interrupt = %d: %s", response.StatusCode, body)
+	}
+}
+
+func TestInterruptRunRejectsAnotherRunnersRun(t *testing.T) {
+	f := newFixture(t)
+	run := f.queueRun(t)
+	other, err := f.store.CreateToken(t.Context(), "runner-2", tickets.RoleAll)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if response, body := f.call(t, http.MethodPost, "/api/v1/runs/"+run.RunID+"/interrupt", other, struct{}{}); response.StatusCode != http.StatusForbidden {
+		t.Fatalf("interrupt of another runner's run = %d: %s", response.StatusCode, body)
+	}
+}
+
 func TestRemoveRunnerForgetsOnlyAnIdleOfflineRunner(t *testing.T) {
 	f := newFixture(t)
 	run := f.queueRun(t)
