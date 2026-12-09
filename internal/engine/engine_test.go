@@ -743,6 +743,34 @@ func TestNoOpJobCannotEndDone(t *testing.T) {
 			t.Fatalf("ticket = %+v", got)
 		}
 	})
+	t.Run("a pipeline that opens no pull request ends done", func(t *testing.T) {
+		e := newEngine(t)
+		e.Factory.Presets["merge-only"] = factory.Preset{Name: "merge-only", NoPullRequest: true, Steps: testPreset().Steps}
+		ticket, _, err := e.Store.CreateTicket(t.Context(), tickets.NewTicket{
+			Source: "api", Repo: "owner/repo", Title: "Title", Body: "THE REQUEST",
+			Agent: "merge-only", CreatedBy: "alice", SourceKey: "key:no-pr-" + t.Name(),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := e.Tick(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		run, err := e.Assign(t.Context(), "runner-1", []string{"steps"}, nil, false)
+		if err != nil || run == nil {
+			t.Fatalf("run = %v, err = %v", run, err)
+		}
+		if err := e.Complete(t.Context(), run.RunID, succeed(protocol.OutcomeNoChange, "Merged into the task branch.")); err != nil {
+			t.Fatal(err)
+		}
+		got := ticketOf(t, e, ticket.ID)
+		if got.State != tickets.StateDone || got.PRNumber != 0 {
+			t.Fatalf("ticket = %+v", got)
+		}
+		if message := lastMessage(t, e, ticket.ID); !strings.Contains(message, "opens no pull request") {
+			t.Fatalf("message = %q", message)
+		}
+	})
 	t.Run("no change with a closed unmerged pull request fails", func(t *testing.T) {
 		e := newEngine(t)
 		e.FindPR = func(context.Context, string, string) (*PR, error) {

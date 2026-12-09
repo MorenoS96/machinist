@@ -759,7 +759,7 @@ func (e *Engine) Complete(ctx context.Context, runID string, completion protocol
 				Message: fmt.Sprintf("Gate %q has no timeout and cannot pause an automated job.", gateStepName),
 			}
 		}
-		transition := decide(status, report, reason, pr)
+		transition := decide(status, report, reason, pr, e.expectsPullRequest(ticket.Agent))
 		if transition.State == tickets.StateWaiting {
 			if remainingTimeoutMillis != nil {
 				transition.RemainingTimeoutMillis = remainingTimeoutMillis
@@ -1301,9 +1301,21 @@ func (e *Engine) readReviews(ctx context.Context, runID string, number int, merg
 	return &reviews, nil
 }
 
+// expectsPullRequest says whether a job on this pipeline is meant to end in a
+// pull request. A pipeline declaring pull_request: false produces its result
+// somewhere else — a branch a person turns into a PR, or no repository change
+// at all — so having no pull request says nothing about whether it worked.
+func (e *Engine) expectsPullRequest(pipeline string) bool {
+	if e.Factory == nil {
+		return true
+	}
+	preset, ok := e.Factory.Preset(pipeline)
+	return !ok || !preset.NoPullRequest
+}
+
 // decide is the state table for the end of a run. A job ends done (with a pull
 // request or without one), waiting at a gate, or failed.
-func decide(status string, report *protocol.Report, reason string, pr *PR) tickets.Transition {
+func decide(status string, report *protocol.Report, reason string, pr *PR, expectsPR bool) tickets.Transition {
 	transition := tickets.Transition{}
 	if pr != nil {
 		transition.PRNumber = pr.Number
@@ -1375,6 +1387,13 @@ func decide(status string, report *protocol.Report, reason string, pr *PR) ticke
 				at = time.Now()
 			}
 			transition.MergedAt = &at
+			return transition
+		}
+		// A pipeline that declares it opens no pull request has nowhere for one
+		// to come from, so its absence is not a failure.
+		if !expectsPR {
+			transition.State = tickets.StateDone
+			transition.Message = report.Summary + " This pipeline opens no pull request."
 			return transition
 		}
 		transition.State = tickets.StateFailed
