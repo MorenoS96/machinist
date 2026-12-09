@@ -4,6 +4,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/owainlewis/machinist/internal/factory"
 	"github.com/owainlewis/machinist/internal/tickets"
 )
 
@@ -84,5 +85,42 @@ func TestAChildWaitsWhenItsDependencyProducedNothing(t *testing.T) {
 	request, err = e.Assign(t.Context(), "runner-1", []string{"steps"}, nil, false)
 	if err != nil || (request != nil && request.TicketID == child.ID) {
 		t.Fatalf("request = %v, err = %v; want the child NOT claimed after a dependency that produced nothing", request, err)
+	}
+}
+
+// A dependency that ends done with no pull request must unblock its child:
+// that is the shape every subtask job has now that pipelines can declare
+// pull_request: false.
+func TestAChildRunsOnceItsDependencyIsDoneWithNoPullRequest(t *testing.T) {
+	e := newEngine(t)
+	e.Factory.Presets["subtask"] = factory.Preset{Name: "subtask", NoPullRequest: true, Steps: testPreset().Steps}
+	dep, _, err := e.Store.CreateTicket(t.Context(), tickets.NewTicket{Source: "api", Repo: "owner/repo", Title: "Title", Body: "REQ", Agent: "subtask", CreatedBy: "alice", SourceKey: "key:dep-" + t.Name()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	child := newDepTicket(t, e, dep.ID)
+	if err := e.Tick(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	request, err := e.Assign(t.Context(), "runner-1", []string{"steps"}, nil, false)
+	if err != nil || request == nil || request.TicketID != dep.ID {
+		t.Fatalf("request = %v, err = %v", request, err)
+	}
+	if err := e.Complete(t.Context(), request.RunID, succeed("no_change", "Merged into the task branch.")); err != nil {
+		t.Fatal(err)
+	}
+	got := ticketOf(t, e, dep.ID)
+	if got.State != tickets.StateDone || got.PRNumber != 0 {
+		t.Fatalf("dependency = %+v, want done with no PR", got)
+	}
+	if err := e.Tick(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	request, err = e.Assign(t.Context(), "runner-1", []string{"steps"}, nil, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if request == nil || request.TicketID != child.ID {
+		t.Fatalf("request = %v; want the child claimed once the dependency is done with no PR", request)
 	}
 }
