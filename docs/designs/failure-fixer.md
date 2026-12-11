@@ -310,6 +310,29 @@ Each slice is independently reviewable and testable:
 - A narrower fixer API token (reuses operator rights; revoke-to-disable).
 - Recovering artifacts from truncated transcripts (human by design).
 
+## Proof (2026-12-11, this machine)
+
+1. **Artifact-recovery, happy path** — `fixer-e2e-1` (`t_35ef64e88bb4806d`,
+   pipeline `fixer-e2e-missing-plan`) failed at `require-plan` with
+   "the plan step produced no plan.md". The poller classified
+   artifact-recovery, claimed the job, and submitted `fixer-t_35ef64e88bb4806d`
+   on the `fixer` pipeline; the recover agent extracted the plan from the run
+   transcript and seeded a rerun from `require-plan` with the recovered
+   `plan.md`. The resumed run skipped `plan`, passed `require-plan` and
+   `verify-plan`, and the job ended `done`. The second job
+   `fixer-e2e-2` was recovered by the systemd timer's own tick — the whole
+   loop runs unattended.
+2. **Fixer failing escalates** — a fixer job seeded with a non-existent
+   `from_step` (`fixer-broken-1`) failed at its seed step. The poller claimed
+   the fixer job, posted "fixer: recovery failed on fixer-broken-1; original
+   job untouched, needs a human" to the target ticket, and the target's state,
+   run count and `updated_at` were byte-identical afterwards.
+3. **Backlog behaviour** — the first timer tick triaged the pre-existing
+   failed tickets: every unknown failure (including the historical "review
+   step wrote no review.json" cases, whose failed step is `review` itself)
+   became a human note; nothing was rerun or recovered that the rules did not
+   recognise.
+
 ---
 
 *Drafted without EGM (tool not present on this machine); reviewed inline
