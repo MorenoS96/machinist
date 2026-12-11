@@ -215,6 +215,25 @@ func TestCheckpointRespectsMaxPatchBytesCap(t *testing.T) {
 	}
 }
 
+func TestCheckpointCaptureFailureIsVisibleInTheStageError(t *testing.T) {
+	bare := initBareRemote(t)
+	res, _ := run(t, stepsRequest(
+		Step{Name: "checkout", Run: checkoutScript(bare)},
+		Step{Name: "implement", Run: `head -c 4194400 /dev/zero | tr '\0' a > huge.txt`},
+		Step{Name: "review", Run: `echo "oversized worktree" >&2; exit 1`},
+	))
+	if res.State != StateFailed || res.FailedStep != "review" {
+		t.Fatalf("res = %+v", res)
+	}
+	if res.Checkpoint != nil {
+		t.Fatalf("expected no checkpoint when capture fails, got %d bytes", res.Checkpoint.SizeBytes())
+	}
+	stage := res.Stages[2]
+	if !strings.Contains(stage.Error, "checkpoint capture failed") {
+		t.Fatalf("stage error does not mention the capture failure: %q", stage.Error)
+	}
+}
+
 func TestCheckpointHandlesMergeCommitsAndReusesChangePatch(t *testing.T) {
 	bare := initBareRemote(t)
 	req1 := stepsRequest(

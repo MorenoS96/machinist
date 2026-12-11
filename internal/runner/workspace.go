@@ -323,21 +323,23 @@ runSteps:
 			if said := stderr.String(); said != "" && result.State == StateFailed {
 				entry.Error = strings.TrimPrefix(entry.Error+": "+said, ": ")
 			}
-			results = append(results, entry)
-			output.State = result.State
-			output.FailedStep = step.Name
-			output.Error = fmt.Sprintf("step %s: %s", step.Name, entry.Error)
 			// Keep an explanation the failing step left in result.md.
 			if result.State == StateFailed || result.State == StateTimedOut {
 				if summary, readErr := readControlFile(workspace.Control, "result.md"); readErr == nil && summary != "" && summary != beforeResult {
 					output.Report = &protocol.Report{Outcome: protocol.OutcomeFailed, Summary: summary, FailedStep: step.Name}
 				}
 				if canCheckpointStep(request.Steps, index) {
-					if cp, cpErr := captureCheckpoint(workspace, request.Branch, request.BaseBranch, step.Name); cpErr == nil {
+					if cp, cpErr := captureCheckpoint(workspace, request.Branch, request.BaseBranch, step.Name); cpErr != nil {
+						entry.Error = strings.TrimPrefix(entry.Error+"; checkpoint capture failed: "+cpErr.Error(), "; ")
+					} else {
 						output.Checkpoint = cp
 					}
 				}
 			}
+			results = append(results, entry)
+			output.State = result.State
+			output.FailedStep = step.Name
+			output.Error = fmt.Sprintf("step %s: %s", step.Name, entry.Error)
 			stoppedAt = index + 1
 			break runSteps
 		}
