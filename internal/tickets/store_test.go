@@ -1729,7 +1729,7 @@ func TestIssueContentionOnRerunAndReplyReturnsErrStillWorking(t *testing.T) {
 				}
 				assertUnchanged(t, "Rerun")
 
-				if _, err := store.RerunFromStep(ctx, first.ID, "alice", "review"); !errors.Is(err, ErrStillWorking) {
+				if _, err := store.RerunFromStep(ctx, first.ID, "alice", "review", nil); !errors.Is(err, ErrStillWorking) {
 					t.Fatalf("Store.RerunFromStep error = %v, want ErrStillWorking", err)
 				}
 				assertUnchanged(t, "RerunFromStep")
@@ -1748,7 +1748,7 @@ func TestIssueContentionOnRerunAndReplyReturnsErrStillWorking(t *testing.T) {
 					t.Fatal(err)
 				}
 				if endedState == StateFailed {
-					resumed, err := store.RerunFromStep(ctx, first.ID, "alice", "review")
+					resumed, err := store.RerunFromStep(ctx, first.ID, "alice", "review", nil)
 					if err != nil || resumed.State != StateWorking {
 						t.Fatalf("RerunFromStep after contention cleared = (%+v, %v)", resumed, err)
 					}

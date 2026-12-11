@@ -493,3 +493,61 @@ grep -q "post-rebase" feature.txt
 		}
 	})
 }
+
+func TestResumedRunSeedsControlFilesAfterRestore(t *testing.T) {
+	req1 := stepsRequest(
+		Step{Name: "checkout", Run: "true"},
+		Step{Name: "implement", Run: "true"},
+		Step{Name: "review", Run: `
+printf '{"verdict":"revision_needed"}\n' > "$MACHINIST_DIR/review.json"
+echo "review failed" >&2
+exit 1
+`},
+		Step{Name: "publish", Run: "true"},
+	)
+	res1, _ := run(t, req1)
+	if res1.State != StateFailed || res1.FailedStep != "review" || res1.Checkpoint == nil {
+		t.Fatalf("res1 = %+v", res1)
+	}
+
+	// A resumed run starts with the seeded files, over the restored review.json.
+	req2 := stepsRequest(
+		Step{Name: "checkout", Run: "true"},
+		Step{Name: "implement", Run: "exit 99"},
+		Step{Name: "review", Run: `
+test "$(cat "$MACHINIST_DIR/review.json")" = '{"verdict":"accepted"}'
+test "$(cat "$MACHINIST_DIR/plan.md")" = "Seeded plan."
+`},
+		Step{Name: "publish", Run: `test -f "$MACHINIST_DIR/plan.md"`},
+	)
+	req2.ResumeFromStep = "review"
+	req2.Checkpoint = res1.Checkpoint
+	req2.SeedControlFiles = map[string]string{"review.json": `{"verdict":"accepted"}`, "plan.md": "Seeded plan.\n"}
+
+	if res2, _ := run(t, req2); res2.State != StateSucceeded {
+		t.Fatalf("res2 = %+v", res2)
+	}
+}
+
+func TestSeedControlFilesRejectsUnsafeNamesAndOversizeBodies(t *testing.T) {
+	workspace := prepare(t, stepsRequest())
+	for _, tc := range []struct {
+		name string
+		seed map[string]string
+	}{
+		{"path", map[string]string{"../plan.md": "x"}},
+		{"nested", map[string]string{"prompts/plan.md": "x"}},
+		{"too large", map[string]string{"plan.md": strings.Repeat("a", maxControlFile+1)}},
+	} {
+		if err := seedControlFiles(workspace, tc.seed); err == nil {
+			t.Fatalf("seedControlFiles(%v) = nil, want an error", tc.seed)
+		}
+	}
+	if err := seedControlFiles(workspace, map[string]string{"plan.md": "ok"}); err != nil {
+		t.Fatal(err)
+	}
+	body, err := os.ReadFile(filepath.Join(workspace.Control, "plan.md"))
+	if err != nil || string(body) != "ok" {
+		t.Fatalf("plan.md = %q, %v", string(body), err)
+	}
+}

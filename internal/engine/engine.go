@@ -584,6 +584,8 @@ func (e *Engine) Assign(ctx context.Context, runnerName string, harnesses, label
 		GitHubToken:    token,
 		ResumeFromStep: claim.Run.ResumeFromStep,
 		Checkpoint:     checkpoint,
+		// Seeds only mean something on a run that restores a checkpoint.
+		SeedControlFiles: claim.Run.SeedControlFiles,
 	}, nil
 }
 

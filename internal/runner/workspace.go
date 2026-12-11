@@ -201,10 +201,16 @@ func RunSteps(ctx context.Context, request RunRequest, workspace Workspace, data
 	// continuous for the whole run. The reserve is sized for the preset's
 	// steps; loop instances append lifecycle events beyond it, which the log
 	// always accepts.
-	log, err := newEventLogForSteps(filepath.Join(runDirectory, "events.jsonl"), len(request.Steps))
+	eventLogPath := filepath.Join(runDirectory, "events.jsonl")
+	log, err := newEventLogForSteps(eventLogPath, len(request.Steps))
 	if err != nil {
 		return RunResult{State: StateFailed, Error: err.Error()}
 	}
+	// The log holds this run's captured step output, so a step can read what
+	// earlier steps printed (a guard script diagnosing a failure, say). The
+	// step processes are children of the process writing the log, so the path
+	// is valid for them on every runner kind.
+	workspace.Environment = append(workspace.Environment, "MACHINIST_RUN_LOG="+eventLogPath)
 
 	output := RunResult{State: StateSucceeded}
 	// One entry per executed step instance, in run order. Loop steps
@@ -239,7 +245,7 @@ runSteps:
 		if resumeIdx >= 0 && index == resumeIdx && !restored && resumeIteration == 0 {
 			// A path resume restores its checkpoint inside the loop, before
 			// the resumed child, not at the loop step.
-			if restoreErr := restoreCheckpoint(ctx, workspace, request.Checkpoint, log); restoreErr != nil {
+			if restoreErr := restoreCheckpoint(ctx, workspace, request.Checkpoint, request.SeedControlFiles, log); restoreErr != nil {
 				output.State = StateFailed
 				output.FailedStep = step.Name
 				output.Error = fmt.Sprintf("restore checkpoint: %v", restoreErr)
@@ -347,7 +353,7 @@ runSteps:
 		if resumeIdx >= 0 && index == checkoutIdx && index < resumeIdx && !restored && resumeIteration == 0 {
 			// A path resume restores its checkpoint inside the loop, before
 			// the resumed child.
-			if restoreErr := restoreCheckpoint(ctx, workspace, request.Checkpoint, log); restoreErr != nil {
+			if restoreErr := restoreCheckpoint(ctx, workspace, request.Checkpoint, request.SeedControlFiles, log); restoreErr != nil {
 				output.State = StateFailed
 				output.FailedStep = request.Steps[resumeIdx].Name
 				output.Error = fmt.Sprintf("restore checkpoint: %v", restoreErr)

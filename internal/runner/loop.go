@@ -118,7 +118,7 @@ func runLoopStep(ctx context.Context, request RunRequest, step Step, index int, 
 				continue
 			}
 			if resume != nil && !restored && iteration == resume.iteration && childIdx == resume.childIdx {
-				if restoreErr := restoreCheckpoint(ctx, workspace, resume.checkpoint, log); restoreErr != nil {
+				if restoreErr := restoreCheckpoint(ctx, workspace, resume.checkpoint, request.SeedControlFiles, log); restoreErr != nil {
 					out.stopped = true
 					out.state = StateFailed
 					out.failedStep = step.Name

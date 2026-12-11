@@ -361,6 +361,13 @@ var postgresMigrations = []postgresMigration{
 			`ALTER TABLE automations ADD COLUMN IF NOT EXISTS base_branch TEXT NOT NULL DEFAULT ''`,
 		},
 	},
+	{
+		version: 12,
+		statements: []string{
+			`ALTER TABLE tickets ADD COLUMN IF NOT EXISTS resume_control_files TEXT NOT NULL DEFAULT ''`,
+			`ALTER TABLE runs ADD COLUMN IF NOT EXISTS resume_control_files TEXT NOT NULL DEFAULT ''`,
+		},
+	},
 }
 
 func postgresMaxOpenConns() (int, error) {
