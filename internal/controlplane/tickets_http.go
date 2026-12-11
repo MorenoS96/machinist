@@ -624,6 +624,25 @@ func (s *Server) rerunTicket(w http.ResponseWriter, r *http.Request, tokenName s
 	writeJSON(w, http.StatusOK, ticket)
 }
 
+// addJobNote records a note from the failure-fixer automation (or any
+// operator script) in a job's history. It never reruns or mutates the job.
+func (s *Server) addJobNote(w http.ResponseWriter, r *http.Request, tokenName string) {
+	var body struct {
+		Body string `json:"body"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, 1<<16)).Decode(&body); err != nil || strings.TrimSpace(body.Body) == "" {
+		writeError(w, http.StatusBadRequest, errors.New("body is required"))
+		return
+	}
+	id := r.PathValue("id")
+	if err := s.store.AddNote(r.Context(), id, tokenName, body.Body); err != nil {
+		writeTicketError(w, err)
+		return
+	}
+	s.audit(r, "job.note", "", tokenName, id, "succeeded")
+	writeJSON(w, http.StatusCreated, map[string]string{"status": "ok"})
+}
+
 func (s *Server) cancelTicket(w http.ResponseWriter, r *http.Request, tokenName string) {
 	ticket, err := s.store.Cancel(r.Context(), r.PathValue("id"), tokenName)
 	if err != nil {
