@@ -56,7 +56,7 @@ transcript was truncated.
 
 ## 1. Trigger: a poller, not a webhook, not an engine hook
 
-**Decision: a poller.** A shell script `fixer.sh` in the workspace, run every
+**Decision: a poller.** A Python script `fixer.py` in the workspace, run every
 5 minutes by a systemd user timer (or cron), that pages
 `GET /machinist/jobs` for `state == "failed"` tickets and triages each one.
 It is the same shape as `check-jobs.sh`, which already works on this machine.
@@ -95,7 +95,7 @@ recognise is never auto-fixed.**
 | 0 | Ticket's pipeline is `fixer`, or `fixer_attempts >= 1`, or the job has no failed run with stages | *skip* | — |
 | 1 | Transcript contains a `process.output_truncated` event | **human** | Log "transcript truncated; auto-recovery unsafe". Never auto-fix on a truncated transcript. |
 | 2 | Failing stage `error` matches the infra pattern set (below) | **retry-as-is** | Plain `POST .../rerun` (no `from_step`). |
-| 3 | Failing stage `error` matches a guard's named-artifact diagnostic (below) **and** the run has a checkpoint **and** the transcript is non-empty beyond the guard's own output | **artifact-recovery** | Submit one fixer job (§3), which seeds the rerun. |
+| 3 | Failing stage `error` matches a named-artifact diagnostic (below) **and** the run has a checkpoint | **artifact-recovery** | Submit one fixer job (§3), which seeds the rerun. |
 | 4 | Anything else (incl. semantic review demands, unknown errors, no checkpoint) | **human** | Log the evidence; a person decides. |
 
 **Infra patterns** (case-insensitive, matched against `run_stages.error`;
@@ -110,17 +110,28 @@ human, never to a wrong auto-fix):
 - `connection refused`, `connection reset`, `tls handshake`, `unexpected EOF`,
   `502`, `503`, `504` (transient network / API blips)
 
-**Artifact diagnostics** (strings the shipped guards already write via
-`guard-fail.sh`, mapped to the artifact and the resume step):
+**Artifact diagnostics** (the strings real failures left in `run_stages.error`,
+verified against `tickets.db`):
 
-- `the plan step produced no plan.md` → artifact `plan.md`, resume at the
-  step after the plan step
-- `the review step wrote no review.json` (or a `review.json` empty/missing
-  diagnostic from `review.sh`) → artifact `review.json`, resume at the step
-  after review
-- A future guard that follows the same `"<step> produced no <artifact>"`
-  shape is recognised by that shape, not by an enumerated string list; the
-  mapping table lives in `fixer.sh` and is data, not code.
+- `no plan.md in <dir>` / `the plan step produced no plan.md` (the
+  `require-plan` guard and `write-plan.sh`) → artifact `plan.md`, resume at
+  the failed step. The engine rejects `from_step` *after* the failed step
+  (`tickets_http.go`: "cannot resume from step X after failed step Y"), and
+  that is exactly right here: the failed step (`require-plan`, `write-plan`)
+  is the step that *consumes* `$MACHINIST_DIR/plan.md`, and the seeded file
+  is written into `$MACHINIST_DIR` before it runs, so the resumed step
+  succeeds on the recovered artifact.
+- `the review step wrote no review.json` **when the failed step is `revise`**
+  (2 of the 3 observed cases) → artifact `review.json`, resume at `revise`:
+  `machinist verdict` reads `$MACHINIST_DIR/review.json`, which the seed
+  supplies.
+- The same message when the failed step is **`review` itself** is **human**:
+  `review.sh` deletes any `review.json` before re-running the agent, so a
+  seed cannot survive the resumed step; only a re-run of the agent can
+  produce the file, which is a retry decision for a person, not a seeding
+  one.
+- The mapping table lives in `fixer.py` and is data, not code; a new guard
+  diagnostic is a new row, and an unmapped diagnostic is human by default.
 
 The checkpoint requirement in rule 3 is load-bearing: without a checkpoint
 there is no `from_step` resume (`store.RerunFromStep` returns
@@ -170,12 +181,16 @@ steps:
   the transcript does not contain the artifact, write nothing and exit 1.*
 - **`fixer-seed-rerun.sh`** reads `recovered/<artifact>`, verifies it is
   non-empty, and posts
-  `POST /machinist/jobs/<original>/rerun {"from_step": "<step after the
-  failed step>", "control_files": {"<artifact>": "<content>"}}`. The engine
-  writes the control file into the restored `$MACHINIST_DIR` before the
-  resumed step (`be37b23`), so e.g. the `write-plan` step downstream finds
-  its input. The rerun then runs the *original* pipeline; the fixer job
-  itself ends `done` after seeding.
+  `POST /machinist/jobs/<original>/rerun {"from_step": "<the failed step>",
+  "control_files": {"<artifact>": "<content>"}}`. The engine writes the
+  control file into the restored `$MACHINIST_DIR` before the resumed step
+  (`be37b23`), and the resumed step — the one that failed for want of the
+  artifact — consumes it: `require-plan` finds its `plan.md`, `write-plan`
+  finds its `plan.md`, `revise`'s verdict finds its `review.json`. (Resume
+  *after* the failed step is rejected by the engine and is not needed: the
+  artifact belongs to the step that failed to produce or find it.) The rerun
+  then runs the *original* pipeline; the fixer job itself ends `done` after
+  seeding.
 - **Credentials.** One dedicated operator-scope token named `fixer`, stored
   as `.machinist/fixer.token` (never committed), handed to every fixer step
   through `runner.yaml`'s `env:` block as `MACHINIST_FIXER_TOKEN` plus
@@ -189,20 +204,21 @@ steps:
 
 | Action | Executor | Credentials |
 | --- | --- | --- |
-| Poll + classify + retry-as-is + escalation notes | `fixer.sh` on this machine | operator token (read + rerun + note) |
+| Poll + classify + retry-as-is + escalation notes | `fixer.py` on this machine | operator token (read + rerun + note) |
 | Artifact recovery | agent job on the `fixer` pipeline, run by the normal runner | `fixer` token (events read + seeded rerun), `GH_TOKEN` as any job |
 | Resumed original run | normal runner, normal pipeline | unchanged |
 
 ## 4. Guardrails
 
 1. **Max one fixer attempt per ticket.** New column
-   `tickets.fixer_attempts INTEGER NOT NULL DEFAULT 0`. The poller *claims*
-   the ticket with a conditional update (`UPDATE tickets SET
-   fixer_attempts=fixer_attempts+1 WHERE id=? AND fixer_attempts=0`) before
-   acting, so two overlapping ticks cannot double-fire; if the action itself
-   fails, the claim is rolled back and an escalation note is logged. Reset to
-   0 on human rerun, in the same statement that resets `steward_retries`
-   (`store.go:1937`). **Not reusing `steward_retries`**: it counts PR-Steward
+   `tickets.fixer_attempts INTEGER NOT NULL DEFAULT 0`. The poller claims the
+   ticket through `POST /machinist/jobs/{id}/fixer-claim`, a conditional
+   update (`UPDATE tickets SET fixer_attempts=fixer_attempts+1 WHERE id=? AND
+   fixer_attempts=0`, 409 when already taken), before acting, so two
+   overlapping ticks cannot double-fire; if the action itself fails, the
+   poller releases the claim (`{"release":true}`) and an escalation note is
+   logged. Reset to 0 on human rerun, in the same statement that resets
+   `steward_retries` (`store.go`). **Not reusing `steward_retries`**: it counts PR-Steward
    CI requeues on a live PR; conflating the two counters would let a CI
    retry consume the fixer's one attempt and vice versa. The pattern is
    copied, the column is new.
@@ -261,8 +277,8 @@ Each slice is independently reviewable and testable:
 2. **`fixer` pipeline + agent + scripts (workspace).** `fixer.yaml`,
    `agents/fixer.md`, `fixer-seed-rerun.sh`, `fixer.token` handling in
    `runner.yaml`. Proof: a hand-submitted fixer job seeds a rerun correctly.
-3. **Poller (workspace).** `fixer.sh` with the §2 rules as a pure, testable
-   classification function (`fixer.sh classify <json>` + a self-test with
+3. **Poller (workspace).** `fixer.py` with the §2 rules as a pure, testable
+   classification function (`--self-test` with
    fixture stage-errors, including the truncated-transcript case), claim
    logic, note posting, systemd timer unit.
 4. **End-to-end proofs.** Two synthetic cases (§6).
@@ -272,10 +288,11 @@ Each slice is independently reviewable and testable:
 1. **Artifact-recovery, happy path.** A synthetic pipeline
    `fixer-e2e-missing-plan` whose plan step prints a plan to stdout (so it
    lands in the transcript) but never writes `plan.md`, followed by the
-   existing `require-plan` guard. Submit → fails at the guard → poller
-   classifies artifact-recovery → fixer job extracts the plan from the
-   transcript → seeded rerun from the step after plan → job proceeds and
-   completes, with every fixer decision visible in the ticket log.
+   existing `require-plan` guard and a `verify-plan` step. Submit → fails at
+   the guard → poller classifies artifact-recovery → fixer job extracts the
+   plan from the transcript → seeded rerun from `require-plan` with the
+   recovered `plan.md` → guard and verify pass → job `done`, with every fixer
+   decision visible in the ticket log.
 2. **Fixer failing escalates.** A synthetic fixer-targeted job whose
    recovery cannot succeed (e.g. artifact absent from the transcript, or a
    fixer job pointed at a bogus repo): the fixer job ends failed, the
