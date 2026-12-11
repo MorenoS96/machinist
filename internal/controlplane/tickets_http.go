@@ -643,6 +643,39 @@ func (s *Server) addJobNote(w http.ResponseWriter, r *http.Request, tokenName st
 	writeJSON(w, http.StatusCreated, map[string]string{"status": "ok"})
 }
 
+// fixerClaim lets the failure-fixer poller take (or give back) its one
+// attempt on a job, so overlapping ticks cannot both act on the same failure.
+func (s *Server) fixerClaim(w http.ResponseWriter, r *http.Request, _ string) {
+	var body struct {
+		Release bool `json:"release"`
+	}
+	if r.ContentLength > 0 {
+		if err := json.NewDecoder(io.LimitReader(r.Body, 1<<12)).Decode(&body); err != nil {
+			writeError(w, http.StatusBadRequest, err)
+			return
+		}
+	}
+	id := r.PathValue("id")
+	if body.Release {
+		if err := s.store.ReleaseFixerAttempt(r.Context(), id); err != nil {
+			writeTicketError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]bool{"claimed": false})
+		return
+	}
+	claimed, err := s.store.ClaimFixerAttempt(r.Context(), id)
+	if err != nil {
+		writeTicketError(w, err)
+		return
+	}
+	if !claimed {
+		writeJSON(w, http.StatusConflict, map[string]bool{"claimed": false})
+		return
+	}
+	writeJSON(w, http.StatusCreated, map[string]bool{"claimed": true})
+}
+
 func (s *Server) cancelTicket(w http.ResponseWriter, r *http.Request, tokenName string) {
 	ticket, err := s.store.Cancel(r.Context(), r.PathValue("id"), tokenName)
 	if err != nil {

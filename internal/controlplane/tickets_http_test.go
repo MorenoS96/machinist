@@ -1241,3 +1241,25 @@ func TestJobNoteEndpointRecordsAFixerNote(t *testing.T) {
 		t.Fatalf("ticket = %v, err = %v", ticket, err)
 	}
 }
+
+// The poller claims its one fixer attempt atomically; a second claim gets 409
+// until a release or a human rerun.
+func TestFixerClaimIsOnceUntilReleased(t *testing.T) {
+	f := newFixture(t)
+	created := f.run(t, "linear:ENG-151")
+
+	resp, body := f.call(t, http.MethodPost, "/machinist/jobs/"+created.ID+"/fixer-claim", f.token, nil)
+	if resp.StatusCode != http.StatusCreated || !strings.Contains(string(body), `"claimed":true`) {
+		t.Fatalf("claim = %d: %s", resp.StatusCode, body)
+	}
+	if resp, body := f.call(t, http.MethodPost, "/machinist/jobs/"+created.ID+"/fixer-claim", f.token, nil); resp.StatusCode != http.StatusConflict {
+		t.Fatalf("second claim = %d: %s", resp.StatusCode, body)
+	}
+	resp, _ = f.call(t, http.MethodPost, "/machinist/jobs/"+created.ID+"/fixer-claim", f.token, map[string]bool{"release": true})
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("release = %d", resp.StatusCode)
+	}
+	if resp, body := f.call(t, http.MethodPost, "/machinist/jobs/"+created.ID+"/fixer-claim", f.token, nil); resp.StatusCode != http.StatusCreated || !strings.Contains(string(body), `"claimed":true`) {
+		t.Fatalf("claim after release = %d: %s", resp.StatusCode, body)
+	}
+}
