@@ -727,6 +727,56 @@ func TestARejectedPushFailsTheJob(t *testing.T) {
 	}
 }
 
+// A run that ends with no report is an accident, so the control plane retries it
+// instead of failing the job: it waits 30s, resumes from the failed step's
+// checkpoint, and the job lands. The fake claude crashes on its first implement
+// step and does the work on the second, so the job ends done with two runs, and
+// the timeline records the retry without telling a person.
+func TestACrashedRunRetriesAfterTheBackoffAndTheJobLands(t *testing.T) {
+	s := startWith(t, options{claude: func(output string) string {
+		return "#!/bin/sh\n" + fakeLaterSteps(output) + `cat > /dev/null
+if [ ! -s ` + output + `/crashed ]; then
+  echo the harness died > ` + output + `/crashed
+  exit 1
+fi
+echo '- Used Postgres, because the request named no database.' > "$MACHINIST_DIR/assumptions.md"
+git commit --quiet --allow-empty -m 'use postgres'
+echo '{"type":"result","subtype":"success","num_turns":2,"duration_ms":1000,"total_cost_usd":0.25,"usage":{"input_tokens":100,"output_tokens":20}}'
+`
+	}})
+	ticket := s.createTicket(t)
+	s.waitForState(t, ticket.ID, tickets.StateDone)
+	runs, err := s.store.Runs(t.Context(), ticket.ID)
+	if err != nil || len(runs) != 2 {
+		t.Fatalf("runs = %+v, err = %v", runs, err)
+	}
+	if runs[0].Status != tickets.RunFailed || runs[0].Report != nil || runs[0].FailedStep != "implement" {
+		t.Fatalf("first run = %+v", runs[0])
+	}
+	if runs[1].Status != tickets.RunSucceeded || runs[1].ResumeFromStep != "implement" {
+		t.Fatalf("second run = %+v", runs[1])
+	}
+	if runs[0].EndedAt == nil || runs[1].StartedAt == nil || runs[1].StartedAt.Sub(*runs[0].EndedAt) < 30*time.Second {
+		t.Fatalf("the retry started at %v, 30s after the failed run ended at %v", runs[1].StartedAt, runs[0].EndedAt)
+	}
+	entries, err := s.store.Entries(t.Context(), ticket.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	retry := ""
+	for _, entry := range entries {
+		if entry.Kind == tickets.EntryRetry {
+			retry = entry.Body
+		}
+	}
+	if !strings.Contains(retry, "retrying in 30s") || !strings.Contains(retry, "attempt 1") {
+		t.Fatalf("the timeline does not record the retry: %q (entries %+v)", retry, entries)
+	}
+	if merged := s.github.Merged(); len(merged) != 1 || merged[0] != "7" {
+		t.Fatalf("merged = %v", merged)
+	}
+}
+
 // A job whose work needed no change pushes nothing, opens no pull request,
 // and ends FAILED: a job that produced nothing must not look like success.
 // (This test used to assert done — that was the silent-success bug.)

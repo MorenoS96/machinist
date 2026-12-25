@@ -1,7 +1,7 @@
 # Engineering Spec: Retrying a failed run
 
 * **Author:** (agent)
-* **Status:** Accepted — the store and engine subtasks land alongside this note
+* **Status:** Implemented — the store and engine subtasks are merged
 * **Date:** 2026-12-25
 * **Issues:** `docs/plans/retry-failed-runs-with-backoff.md` (VISION.md "Next" item 1); subtasks: tickets store, engine, docs
 * **Baseline:** Machinist `main` (`b82ac9ee`, with workspace checkpoints, seeded rerun from a step, and lost-runner retries already shipped)
@@ -79,7 +79,9 @@ it.
 
 Each retry writes one `ticket_entries` row of a new kind, `retry`, authored by `machinist`:
 
-> run 7 failed at step `checkout`; retrying in 30s from that checkpoint (attempt 2 of 3)
+> retry: run run_1a2b failed at step checkout; retrying in 30s (attempt 1)
+
+The attempt number counts retries, so the line above is the job's second run of three.
 
 It must not use `AddInput` or `TouchRerun`, and `retry` is deliberately not one of the kinds
 `turnsSinceHuman` counts (`request`, `comment`, `review`, `ci`). Otherwise every retry would
@@ -95,8 +97,8 @@ Steward has with its bounded requeues.
 Two things bound the cost:
 
 1. **A hard cap.** Three runs per job, shared with lost-runner retries. There is no config knob
-   for the count or the backoff; adding one would touch config, reload, the settings UI and these
-   docs for no operational need.
+   for the count, the backoff, or an off switch (`retry_failed_runs` is not a key); adding one
+   would touch config, reload, the settings UI and these docs for no operational need.
 2. **Only report-less runs retry.** A run that produced `result.md` has already spent its tokens
    and stated its outcome, so it is escalated rather than re-run. The worst case is three runs of
    a pipeline that was going to run anyway, not an unbounded loop.

@@ -141,8 +141,9 @@ needs a person, or fails. See [Factory files](docs/factory.md#pipelines).
 A run that ends without a report is retried, whether its runner was lost or a step failed. The
 three-attempt cap is shared between both, so a job runs at most three times before it fails, and
 a person is only told when the attempts are exhausted. A lost runner retries at once; a failed
-run waits 30s, then 60s, and resumes from the failed step's checkpoint when one exists. The retry
-is recorded in the job timeline as a `retry` entry, which does not count as human input. See
+run writes its wait into the job's `retry_after` column — 30s, then 60s — and is not handed to a
+runner until that deadline passes, resuming from the failed step's checkpoint when one exists. The
+retry is recorded in the job timeline as a `retry` entry, which does not count as human input. See
 [retry failed runs](docs/designs/retry-failed-runs.md). Each run has a deadline from
 the pipeline's `timeout` or `server.run_timeout`. A step that prints nothing for its
 `idle_timeout` (15 minutes by default) is stopped so a hung agent frees its slot. Machinist

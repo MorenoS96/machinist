@@ -70,6 +70,10 @@ github:
 #   webhook: https://hooks.slack.com/services/...
 ```
 
+There is no key for run retries. A run that ends with no report is retried by the control plane
+after 30s, then 60s, inside the three-attempt cap; a run that wrote `result.md` goes to a person
+instead. See [retry failed runs](designs/retry-failed-runs.md).
+
 | Key | Meaning |
 | --- | --- |
 | `listen` | Address for the UI, API and runners. Defaults to `127.0.0.1:7331` (or `:$PORT` when `PORT` is set on Cloud Run or with `public_url`). On loopback, requests whose Host is not `localhost`, `127.0.0.1` or `[::1]` get 421, blocking DNS rebinding |
