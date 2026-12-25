@@ -1,114 +1,105 @@
-# Plan: retry a failed run with backoff
+# Plan: automatic retry of failed runs with backoff
 
 ## What and why
 
-`VISION.md` §"Next" lists exactly one unfinished roadmap item:
-
-> 1. **Retry a failed run.** Retry a run that failed with backoff, not only one whose runner
-> was lost.
-
-Today only `RunInterrupted` (a lost runner) keeps a job working; every other non-success run —
-`RunFailed`, `RunTimedOut`, or a succeeded run that produced no report — immediately moves the
-ticket to `failed` and pings a person (`internal/engine/engine.go:1319-1341` `decide`,
-`internal/engine/notify.go:104-109`). The other candidate next steps are not finishable in one
-job: the failure-fixer's remaining half is a Python poller in the separate
-`machinist-workspace` repo, loop-steps slices 1–6 are already implemented and only need a
-workspace example pipeline (outside this repo), and the egress credential proxy is a full infra
-project (`docs/designs/egress-credential-proxy.md`, status *Proposed*).
-
-So the next step is: **when a run fails in an infra-shaped way, Machinist retries it itself after
-a short backoff, resuming from the checkpoint of the failed step, bounded by the attempt cap that
-already exists, and only tells a person when the retries are exhausted.**
+`VISION.md`'s "Next" roadmap has exactly one item: **"Retry a failed run. Retry a run
+that failed with backoff, not only one whose runner was lost."** Today, a run that
+reports failure moves the ticket straight to `failed` (`decide()` in
+`internal/engine/engine.go`) and waits for a human; only lost-runner (`RunInterrupted`)
+runs are requeued, capped at 3 automatic attempts by `maxAttempts` and
+`Store.TurnsSinceHuman`. This job makes a `failed` run keep the ticket `working`,
+record a backoff delay, requeue a fresh attempt when the delay has passed, and only
+move the job to `failed` once the automatic attempts are used up — with a message that
+names the attempts and the last error. All other roadmap items are shipped (all specs
+in `docs/designs/` are Implemented or explicitly out of repo scope; loop-steps slices
+1–5 done; failure-fixer repo slice landed), so this is the logical next step.
 
 ## Design decisions
 
-1. **Which failures are retried.** Only runs that ended with **no report** (`report == nil`),
-   i.e. a harness crash, a git/checkout error, a timeout with no `result.md`. A run that wrote
-   `result.md` and reported `failed:`/`no_change` is a semantic decision by the agent; retrying it
-   three times would burn tokens for a job the agent has already said it cannot do. This matches
-   the classification in `docs/designs/failure-fixer.md` §2 (rule 2 "infra → retry as-is", rule 4
-   "anything else → human").
-2. **Resume, not restart.** The retry resumes from the failed step's checkpoint when one exists.
-   The machinery is already there: a failing step captures a checkpoint
-   (`internal/runner/workspace.go:337-342`, `internal/runner/loop.go:211-216`), `runs.failed_step`
-   records the step, `QueueRun` copies the ticket's `resume_from_step`/`resume_checkpoint_run` into
-   the new run (`internal/tickets/store.go:2262-2284`), and `applyTransition` preserves those
-   columns while the ticket stays `working` (`internal/tickets/store.go:2064-2072`). If there is
-   no checkpoint, the retry starts from the beginning.
-3. **Reuse the existing attempt cap.** `maxAttempts = 3` (`internal/engine/engine.go:27-28`) and
-   `Store.TurnsSinceHuman` (`internal/tickets/store.go:2246`) already bound the lost-runner
-   retries. A retry counts as one of those attempts, so a job runs at most three times before
-   failing — no new counter, no config knob. A human rerun rearms the budget (it inserts an input
-   entry), which is the same semantics `fixer_attempts` has.
-4. **Backoff: 30s, then 60s.** Exponential, matching the `deliverBackoff = 30 * time.Second`
-   precedent in `internal/engine/outbox.go:16`. Long enough to clear a transient GitHub/CI blip,
-   short enough that a job still finishes in one shift. No `server.retry_*` config key: the cap is
-   already bounded by the existing one.
-5. **Persist the delay on the ticket**, not in memory. New nullable `retry_after TEXT` column on
-   `tickets`, filtered in the SQL of `Store.TicketsAwaitingRun` (`internal/tickets/store.go:2211`)
-   so a not-yet-due ticket is simply not listed. The engine ticks every second
-   (`internal/engine/engine.go:24`), so a due retry queues on the next tick. This is restart-safe:
-   a control-plane restart never loses a pending retry.
-6. **The retry is recorded in the job history, but is not a human touch.** Insert a
-   `ticket_entries` row of a new kind `retry` (author `machinist`) saying "run … failed at step
-   …; retrying in 30s from that checkpoint (attempt 2 of 3)". It must **not** use
-   `AddInput`/`TouchRerun`, must **not** be one of the kinds `turnsSinceHuman` counts
-   (`request`, `comment`, `review`, `ci`) — otherwise the retry would reset its own budget and
-   retry forever — and must not clear `fixer_attempts`.
-7. **No notification while retrying.** The ticket is `working`, `needsPerson` is false. The person
-   hears only when the attempts are exhausted, exactly as with PR Steward's automatic requeue
-   (`internal/tickets/pulls.go:208-275`).
+1. **Which failures retry:** only `RunFailed` completions (agent ran and reported a
+   failure, or ended without a report). `RunInterrupted` already retries via the
+   existing lost-runner path. Human cancellations (`RunCancelled` with
+   `CancelRequested`) and gate denials are never retried. `RunTimedOut` is **not**
+   retried: a timeout burns the whole run budget, and the failure-fixer's
+   classification table (outside this repo) is the right place for failure triage.
+2. **Retry count:** reuse the existing cap. `advance()` already fails tickets after
+   `maxAttempts = 3` automatic runs since the last human input (`TurnsSinceHuman`,
+   verified to read 1 after the first agent run and 2 after the second, because the
+   `EntryRequest` is consumed by run 1). A failed run that stays `working` is
+   requeued by exactly that machinery, so the ladder is: attempt 1 → fail → +30s →
+   attempt 2 → fail → +60s → attempt 3 → fail → `failed` with a message naming the
+   attempts. No second counter. `TicketsAwaitingRun` lists working tickets with no
+   queued or running agent run, so a `working` ticket parked with a future
+   `retry_after` is picked up by `advance()` once the delay has passed — no new
+   queue query is needed.
+3. **Opt-out:** `server.retry_failed_runs` (bool, default `true`) so a deployment that
+   does not want to spend tokens on retries can turn it off, and so the existing e2e
+   tests that assert "one failed run ⇒ StateFailed" stay deterministic.
+4. **Backoff is hardcoded** (30s then 60s, doubling — same idiom as
+   `internal/agentrunner/daemon.go`), no new config key. Engine tests use the fake
+   clock (`e.now = func() time.Time { ... }`), so no test actually sleeps.
+5. **No ticket history entry for the retry.** Input-kind entries (`EntryRequest`,
+   `EntryComment`, `EntryReview`, `EntryCI`) reset `TurnsSinceHuman` and would make
+   retries infinite. The retry is recorded only as an engine log line and as the
+   extra failed run in the job's existing run history.
+6. **Interaction with the failure-fixer:** the fixer poller only claims tickets in
+   state `failed`, so it now acts only after the automatic attempts are exhausted —
+   a feature (retry → fixer → human ladder), stated in the spec.
+7. **Due check in Go, not SQL:** `advance()` skips a ticket whose `RetryAfter` is in
+   the future (`e.now()`), instead of changing `TicketsAwaitingRun`'s signature.
+   `QueueRun` clears `retry_after` so a queued attempt is not "not yet due".
 
 ## Subtasks
 
-| # | Title | Files | Depends on |
-|---|---|---|---|
-| 1 | Store: the retry delay and the retry record | `internal/tickets/store.go`, `internal/tickets/postgres.go`, `internal/tickets/*_test.go` | — |
-| 2 | Engine: decide to retry, and the exhausted-attempts message | `internal/engine/engine.go`, `internal/engine/*_test.go` | 1 |
-| 3 | Docs: architecture, factory, pipelines, run API, design note | `ARCHITECTURE.md`, `docs/factory.md`, `docs/pipelines.md`, `docs/run-api.md`, `docs/mcp.md`, `docs/designs/retry-failed-runs.md` | — (parallel) |
+1. **Design spec** — `docs/designs/retry-failed-runs.md` (repo template; the ladder
+   above). No code. *(parallel)*
+2. **Store: persist `retry_after`** — SQLite + Postgres columns, `Ticket`/`Transition`
+   fields, `applyTransition` writes it, `QueueRun` clears it, store tests. *(parallel)*
+3. **Engine + config: the retry policy** — depends on 2 (needs the `RetryAfter` field
+   to compile). Config key `retry_failed_runs` with default/validation, `Options`
+   field, wiring in `server.go`, retry decision in the run-completion path, skip in
+   `advance()`, exhaustion message, engine tests with the fake clock. *(after 2)*
+4. **Docs + e2e determinism** — `docs/configuration.md` (sample block + key table),
+   `VISION.md` (remove roadmap item 1, update the retry sentence), `ARCHITECTURE.md`
+   (run/retry contract), and one line in the shared e2e config adding
+   `retry_failed_runs: false`. *(after 3, because the YAML key must exist)*
 
-Subtasks 1 and 3 can start immediately. 2 needs 1's `retry_after` column and the new
-`tickets.Transition` field. Each subtask stays inside its own directory, so they do not collide.
-Deliberately **not** in scope: the web UI (`internal/controlplane/web`) — the job page already
-lists every run, and a `retry_after` field that is not surfaced in the UI is not a failure.
+Note: 2 and 3 were kept separate because store and engine are independent seams, but
+config and engine are merged into subtask 3: the config field, the `Options` field and
+the `server.go` wiring are mutually compile-dependent, so splitting them would create
+a circular dependency between two parallel jobs.
 
-## Verification
+## Open questions
 
-`just check` is the repo's gate (`Justfile`): Python script tests, site/web npm build+test,
-`gofmt`, `go vet`, staticcheck, `go test -race ./...`, `go build ./...`. The engine tests use a
-real SQLite store in `t.TempDir()` plus a fake clock (`store.SetClock`, `e.now = func() ...`,
-see `internal/engine/gate_test.go:23`), which is enough to prove the delay without waiting
-30 seconds in real time. Postgres parity is checked in `internal/tickets/postgres_test.go`, which
-only runs when `TEST_POSTGRES_URL` is set — the new column must be added to both dialects'
-migration lists.
+None — all ambiguities were resolved (see below).
 
 ## Resolved (auto)
 
-- **Which failures count as retryable?** Only runs that ended with no report (infra-shaped); a run
-  that reported `failed:`/`no_change` stays with a person (grounds: `docs/designs/failure-fixer.md`
-  §2 rules 2 and 4, and the token-burn guardrail in `VISION.md`).
-- **Shared attempt cap or a separate retry counter?** Shared: reuse `maxAttempts = 3` and
-  `TurnsSinceHuman`; a human rerun rearms it (same semantics as `fixer_attempts`,
-  `store.go:1986-1998`).
-- **Add a config knob for attempts/backoff?** No — bounded by the existing cap; a knob would touch
-  config, reload, settings UI and docs for no operational need.
-- **Gate-without-timeout failures** (`automationNoTimeout`, `engine.go:699-704`) end up retried
-  three times. Accepted: the cap bounds it and the final message names the attempts. Testing this
-  path is out of scope; the retry rules are written in terms of "no report", which that path also
-  satisfies.
-- **Where the delay is enforced:** in `TicketsAwaitingRun`'s SQL, not in memory, so a control-plane
-  restart does not lose a pending retry.
-- **Backoff length:** 30s then 60s, following `deliverBackoff` in `internal/engine/outbox.go:16`.
-- **UI visibility:** skipped; the job page already lists every run and its failure reason.
+- Resolved (auto): Which failures retry? — Only `RunFailed`; not timeouts, not human
+  cancels, not gate denials (VISION item 1; `failure-fixer.md` §2 already classifies
+  outside the engine).
+- Resolved (auto): On by default? — Yes; the Vision states it as core behaviour;
+  `retry_failed_runs: false` is the off switch (a retry costs tokens).
+- Resolved (auto): Backoff length? — Hardcoded 30s then 60s (doubling), no config key
+  (KISS; same idiom as `agentrunner/daemon.go` backoff).
+- Resolved (auto): How does the operator see a retry? — Engine log line + the failed
+  run already visible in run history; deliberately **no** input-kind entry, because
+  it resets `TurnsSinceHuman` and would retry forever.
+- Resolved (auto): New attempt counter or reuse `maxAttempts`? — Reuse: 3 automatic
+  runs total, whichever path queued them (`engine.go:27`, `advance()`).
+- Resolved (auto): Add an e2e test proving retry end-to-end? — No new e2e test; engine
+  tests with the fake clock are the proof, and the shared e2e config turns the feature
+  off so existing failure assertions stay deterministic (a real-agent e2e retry test
+  would add ~90s to CI for no extra confidence).
+- Resolved (auto): Config key shape — `server.retry_failed_runs` bool (default true),
+  not an int count; the cap is already `maxAttempts`.
 
-## Assumptions
-
-- The job is scoped to this repo; the failure-fixer poller and the workspace example pipeline are
-  elsewhere and out of scope.
-- `CHANGELOG.md` is generated by `scripts/release-notes.sh` at release time — do not hand-edit it.
-- Baseline `b82ac9ee` is green (`go test -race ./...`, 1843 tests), so any new failure is ours.
-- No live end-to-end Docker run is performed; the behaviour is proven through the engine test
-  harness with a fake clock.
+Sources: repo README/VISION.md/AGENTS.md/CONTRIBUTING.md, `docs/designs/`,
+`docs/configuration.md`, engine/store/config sources verified line by line, and the
+research digest (`research.md`). The Obsidian vault was searched for
+"machinist"/"retry"/"backoff" notes; the project notes there
+(`machinist-plan-pipeline`, `agent-kafka-loop`) contain no retry plan, so they do not
+change this split.
 
 ## plan.json
 
@@ -116,24 +107,30 @@ migration lists.
 {
   "task": "retry-failed-runs-with-backoff",
   "repo": "MorenoS96/machinist",
-  "summary": "VISION.md's only remaining roadmap item is 'Retry a failed run'. Today only a lost runner (RunInterrupted) keeps a job working; any other failed or timed-out run ends the job and pages a person. This job makes an infra-shaped failure (a run that produced no report) retry itself after a 30s/60s backoff, resuming from the failed step's checkpoint, bounded by the existing maxAttempts = 3 cap, recorded in the job history without counting as a human touch, and only escalated to a person when the attempts are exhausted.",
+  "summary": "Implement VISION.md's roadmap item: a failed run is retried automatically with backoff (30s, then 60s) inside the existing maxAttempts=3 cap, instead of the job going straight to failed. Only RunFailed completions retry (not timeouts, human cancels, or gate denials); server.retry_failed_runs (bool, default true) is the off switch; the retry is logged by the engine, not written as a ticket history entry, because input-kind entries reset TurnsSinceHuman. Docs, ARCHITECTURE.md, and e2e determinism follow.",
   "open_questions": [],
   "subtasks": [
     {
       "id": 1,
-      "title": "Store: the retry delay and the retry record",
-      "prompt": "Repo MorenoS96/machinist (Go). Work only in internal/tickets/ — do not touch internal/engine/, internal/runner/, docs or the web UI.\n\nGoal: the tickets table can hold a 'retry not before' deadline, and a failed turn can be turned back into a working ticket that resumes from the failed step's checkpoint, without counting as human input.\n\nRequired behaviour:\n1. Add a nullable `retry_after TEXT` column to `tickets`: add it to the CREATE TABLE schema in internal/tickets/store.go (~line 92), to the `addColumns(db, \"tickets\", ...)` migration pattern (see store.go:581-613 for the existing style), and to the Postgres `ALTER TABLE ... ADD COLUMN IF NOT EXISTS` list in internal/tickets/postgres.go (~246-308). Add it to `ticketColumns` and `scanTicket` so it reads back; expose it on `Ticket` as an optional time (follow how `GateTimeoutAt`/`MergedAt` optional timestamps are handled) with a json tag like `retry_after,omitempty`.\n2. Add `RetryAfter *time.Time` (or the equivalent) to `tickets.Transition` so callers can set it, and make `Apply`/`CompleteRun` write it when a transition keeps a ticket in StateWorking. `retry_after` must be cleared to NULL whenever a run is queued for the ticket (Store.QueueRun, store.go:2262) and whenever a human input/rerun moves the ticket (the reply/RerunFromStep paths, store.go:1242 and 1998).\n3. When a run completes failed or timed out and the transition keeps the ticket working, also set `resume_from_step` to the run's `failed_step` and `resume_checkpoint_run` to the latest checkpoint for that ticket (helper `latestCheckpoint`, store.go:960) when one exists — so the next `QueueRun` resumes from that step. Note `applyTransition` (store.go:2064-2072) already preserves resume columns while the state stays StateWorking; it clears them otherwise.\n4. `Store.TicketsAwaitingRun` (store.go:2211) must not return a working ticket whose `retry_after` is still in the future. Filter it in SQL, dialect-safe (stamps are TEXT written by `stamp(s.now())`; compare against the store's clock). Keep the existing ORDER BY.\n5. Record the retry in the timeline: add a new entry kind `EntryRetry = \"retry\"` (next to EntryCI/EntryMessage in store.go:52-61) and insert one row authored by `machinist` describing the failed run, the step, the delay and the attempt number. It must NOT be one of the kinds `turnsSinceHuman` counts (request, comment, review, ci) — verify by reading `TurnsSinceHuman` (store.go:2246, which counts kinds request, comment, review, ci) — and must not reset `fixer_attempts` and must not use TouchRerun.\n\nTests first (write these before the behaviour, following the existing style in internal/tickets/store_test.go and internal/tickets/fixer_test.go): a ticket with a future `retry_after` is not listed by TicketsAwaitingRun but is listed once the fake clock (`store.SetClock`, store.go:717) passes it; queueing clears it; a retry entry does not change TurnsSinceHuman and does not clear fixer_attempts; resume_from_step/resume_checkpoint_run point at the failed step and its checkpoint after the retry transition.\n\nRun `go test -race ./internal/tickets/...` and `just check` (gofmt, go vet, staticcheck, go build). Postgres tests skip unless TEST_POSTGRES_URL is set, but the new column must be added to both dialects. Commit with a Conventional Commit message (`feat:` or `test:`)."
+      "title": "Design spec: docs/designs/retry-failed-runs.md",
+      "prompt": "Write the engineering design spec docs/designs/retry-failed-runs.md, following the template of docs/designs/gates-and-triggers.md (Engineering Spec header: Author / Status / Date / Issues / Baseline, then Summary and detailed sections). Do not touch any code. Content must state, exactly: (1) today only RunInterrupted (lost-runner) runs are requeued, capped at maxAttempts=3 automatic runs since the last human input via Store.TurnsSinceHuman (internal/engine/engine.go ~line 27 and advance()); (2) the new rule: when a run completes as RunFailed (agent reported failure or ended without a report) on a ticket nobody cancelled, and fewer than maxAttempts automatic runs have occurred since the last human input, the ticket stays working, gets a retry_after time = now + 30s for the first retry and + 60s for the second, and is requeued once the delay passes; on the third failure the ticket becomes failed with a message naming the attempts and the last error. (3) Never retry: human cancellation (CancelRequested), RunTimedOut, gate deny/timeout transitions. (4) No ticket history entry is written for a retry, because EntryRequest/EntryComment/EntryReview/EntryCI reset TurnsSinceHuman (internal/tickets/store.go TurnsSinceHuman) and would make retries infinite; an engine log line plus the visible run history is the record. (5) The automation ladder: engine retry (up to 3 attempts) -> failure-fixer (which only claims state failed, see docs/designs/failure-fixer.md) -> human. (6) Opt-out key server.retry_failed_runs (bool, default true). (7) Consequence for e2e tests: the shared e2e config gains retry_failed_runs: false so existing single-run failure assertions stay deterministic. Status: Implemented when the PR merges."
     },
     {
       "id": 2,
-      "after": 1,
-      "title": "Engine: decide to retry a failed run, and the exhausted-attempts message",
-      "prompt": "Repo MorenoS96/machinist (Go). Work only in internal/engine/ — do not touch internal/tickets/, internal/runner/, docs or the web UI. Subtask 1 has already added `retry_after` to the tickets store, a `RetryAfter` field on `tickets.Transition`, the `EntryRetry` timeline kind, and the resume wiring; read internal/tickets/store.go to see the exact names before writing code.\n\nCurrent behaviour: `decide` (internal/engine/engine.go:1319) sends every non-success run except `RunInterrupted` to `StateFailed`; `advance` (engine.go:409-422) only requeues after a lost runner and fails with 'Stopped after 3 attempts, because the runner was lost each time.' (engine.go:414-416) when `TurnsSinceHuman >= maxAttempts`. Both clocks are fakeable in tests: `e.now` and `store.SetClock`.\n\nRequired behaviour:\n1. A run that ends `RunFailed`, `RunTimedOut`, or succeeds-but-produced-no-report, and has no report at all, retries: the ticket stays `StateWorking`, `retry_after` is set to now + backoff, and a timeline entry of kind retry is recorded. Runs that wrote a report (`report != nil`) still fail and go to a person — do not change that.\n2. The backoff is 30s for the first retry and 60s for the second, computed from the number of attempts already spent. Use the existing `maxAttempts = 3` cap and `Store.TurnsSinceHuman`; do not add a config knob and do not add a new counter. The retry must not send a notification (`needsPerson` stays false while the ticket is working) and must not reset fixer_attempts.\n3. When the attempts are exhausted, fail with a message that is true for both causes, e.g. it names how many attempts ran, which step failed and the last error — the current 'because the runner was lost each time' wording must not be used when a step failed.\n4. Keep `RunInterrupted` behaviour unchanged (immediate requeue, no backoff).\n5. The automation-gate-without-timeout path (`automationNoTimeout`, engine.go:699-704) may now be retried up to the cap; that is accepted. Do not special-case it.\n\nTests first, in internal/engine/engine_test.go and internal/engine/checkpoint_test.go, using the existing harness (`newEngine` engine_test.go:18, `newTicket` :33, `assignRun` :42, `state` :64, `succeed` :87) and a fake clock (`store.SetClock` plus `e.now = func() time.Time {...}`, see gate_test.go:23). Assert:\n- a failed run with no report leaves the ticket `working` and `retry_after` set; the next `e.Tick` does not queue a run until the clock passes the deadline, and does queue one after it;\n- the retried run resumes from the failed step: after `e.Complete(..., State: RunFailed, FailedStep: \"review\", Checkpoint: ...)` and a Tick, `e.Assign` returns a request whose `ResumeFromStep` is the failed step and whose `Checkpoint` is the saved one (mirror checkpoint_test.go:60-104, including a loop child step name such as `rev#1:finish`);\n- after the third failed attempt the ticket is `failed`, the message names the attempts, and no notification was sent during the retries;\n- a run that reported `failed:` with a report is NOT retried.\n\nRun `go test -race ./internal/engine/...` and `just check`. Commit with a Conventional Commit message."
+      "title": "Store: persist retry_after (SQLite + Postgres) with tests",
+      "prompt": "Add a retry_after timestamp to tickets so the engine can defer a requeued run. Files you may touch: internal/tickets/store.go, internal/tickets/postgres.go, internal/tickets/store_test.go (and new test files under internal/tickets/ if preferred). Do NOT touch internal/engine or internal/config. Requirements: (a) add RetryAfter *time.Time to the Ticket struct and to tickets.Transition (internal/tickets/store.go, Transition is the struct with Gate/RemainingTimeoutMillis fields); (b) add a retry_after column to the SQLite schema in the tickets table and to the additive addColumns migration (precedent: fixer_attempts added via addColumns, store.go ~585), and add an equivalent ALTER to the Postgres migrations in internal/tickets/postgres.go (precedent: the fixer_attempts ALTER at the end of the migration list); (c) include retry_after in ticketColumns so it is scanned into Ticket; (d) in applyTransition, when a Transition carries RetryAfter, write it to the ticket (mirror how Gate and RemainingTimeoutMillis are persisted); (e) in QueueRun, clear retry_after to NULL so a freshly queued attempt is no longer 'not yet due'; keep it NULL/untouched otherwise. Tests in store_test.go using the existing openTestStore pattern (which also runs Postgres when TEST_POSTGRES_URL is set): writing a transition with RetryAfter round-trips into Ticket.RetryAfter; QueueRun clears it; a transition without RetryAfter does not set or clear it spuriously. Verify with: go build ./... && go test -race ./internal/tickets/... . Commit message style: 'feat: tickets can defer a retry run' (Conventional Commits per CONTRIBUTING.md)."
     },
     {
       "id": 3,
-      "title": "Docs: retry behaviour in architecture, factory, pipelines and the run API",
-      "prompt": "Repo MorenoS96/machinist. Docs only — change no Go or JS code. Do not edit CHANGELOG.md (it is generated by scripts/release-notes.sh at release time).\n\nThe behaviour being added: a run that fails without producing a report (harness crash, git/checkout error, timeout with no result.md) is retried automatically after a 30s then 60s backoff, resuming from the failed step's checkpoint, bounded by the existing 3-attempt cap shared with lost-runner retries, recorded in the job timeline as a `retry` entry that is not a human touch, and only escalated to a person once the attempts are exhausted. A run that wrote result.md and reported an outcome is still handed to a person.\n\nUpdate, in place, everywhere the docs currently say the opposite:\n- ARCHITECTURE.md: the job-state table (~line 134) currently defines `failed` as 'A step failed, a gate checkpoint could not be saved, an automation hit a gate without a timeout, the pipeline is gone, or the runner was lost three times' — it must now say the job fails after the retry attempts are exhausted; also check lines 9 and 44 for the same claim.\n- docs/factory.md (~84-86): 'the first command that fails ends its step and the job' — describe the retry and the resume-from-checkpoint behaviour.\n- docs/pipelines.md: add the retry rule where step failure semantics are described.\n- docs/run-api.md and docs/mcp.md: document the new `retry_after` field on the job view (added by the tickets subtask) if those pages list ticket fields.\n- Write a short design note `docs/designs/retry-failed-runs.md` in the style of the existing specs (Engineering Spec header: Author / Status / Date / Issues / Baseline, then Summary and detailed sections; see docs/designs/failure-fixer.md for the shape), covering the classification (infra-shaped failure vs reported outcome), the backoff, the cap, and the guardrail that retries are bounded so they cannot burn unlimited tokens.\n- Check VISION.md's 'Next' list (~line 120) and update it: the 'Retry a failed run' item is now shipped, so it should be removed or marked done — match how completed items are handled elsewhere in that file.\n\nVerify no doc still claims a first failure ends the job: `grep -rn 'first command that fails' ARCHITECTURE.md docs/`. Commit with a Conventional Commit message (`docs:`)."
+      "after": 2,
+      "title": "Engine + config: retry failed runs with backoff, tests first",
+      "prompt": "Implement the engine retry policy. Precondition already in the repo: tickets.Transition and tickets.Ticket have RetryAfter *time.Time (written by applyTransition, cleared by QueueRun) — verify with grep before starting. Files you may touch: internal/engine/engine.go, internal/engine/engine_test.go (or a new retry_test.go in internal/engine), internal/config/config.go, internal/config/config_test.go, internal/controlplane/server.go. Do NOT touch docs, e2e, or the store schema. Behaviour: (1) Config: add yaml key retry_failed_runs (bool) to the Server struct, default true in applyServerDefaults (see run_timeout precedent); document nothing here — docs are another subtask. Add config_test.go tests for default true and explicit false (precedent: TestLoadConfigStewardRetriesBounds). (2) Wire it: add RetryFailedRuns bool to engine.Options and pass machinistConfig.Server.RetryFailedRuns in engine.New call in internal/controlplane/server.go. (3) In the run-completion path (engine Complete/completeRunWithResult, where decide() maps a RunFailed status to StateFailed): when the completion status is RunFailed, the run was NOT cancelled by a human (store keeps RunCancelled with CancelRequested; only retry when decide() would say failed for a RunFailed run), RetryFailedRuns is true, and Store.TurnsSinceHuman(ticket) < maxAttempts (3), transition to StateWorking with RetryAfter = e.now() + backoff, where backoff is 30s for the first retry and 60s for the second (TurnsSinceHuman == 1 -> 30s, == 2 -> 60s; it is 1 after the first agent run and 2 after the second), and write a line to e.Log naming the job, the attempt, and the delay. When TurnsSinceHuman >= maxAttempts, keep StateFailed and make the failure message name the attempts, e.g. append 'Stopped after 3 automatic attempts.' to the decide message. Never retry RunInterrupted (already requeued), RunTimedOut, human cancels, or gate transitions. (4) In advance(), at the top, skip a ticket (return nil) if ticket.RetryAfter is set and e.now() is before it. (5) Tests, using the fake-clock pattern from internal/engine/gate_test.go (e.now = func() time.Time {...}): transient failure then success ends done; repeated failure ends failed after exactly 3 runs with an 'attempt' message and a log line naming the retries; with RetryFailedRuns false, one failure ends failed immediately (no extra runs); a cancelled run is not retried; while retrying, the notify webhook does NOT fire a failed notification (ticket stays working — see internal/engine/notify.go, assert it does not fire until the final failure). Verify with: go build ./... && go test -race ./internal/engine/... ./internal/config/... ./internal/controlplane/... . Commit message: 'feat: a failed run is retried with backoff'."
+    },
+    {
+      "id": 4,
+      "after": 3,
+      "title": "Docs + e2e determinism",
+      "prompt": "Finish the docs and make the e2e suite deterministic. Precondition (already merged by an earlier subtask): the engine retries RunFailed runs with 30s/60s backoff inside the maxAttempts=3 cap, and config key server.retry_failed_runs (bool, default true) exists. Files you may touch: docs/configuration.md, docs/designs/retry-failed-runs.md (only to align wording with the shipped behaviour if it differs), ARCHITECTURE.md, VISION.md, internal/e2e/run_test.go. Requirements: (1) docs/configuration.md: add retry_failed_runs to the sample config block and to the key table, one row: default true, set false to send failures straight to a person; match the table's tone and length (see the github.steward_retries row). (2) VISION.md: remove item 1 of the '## Next' list (it is now shipped) and update the shipped-features sentence 'a run whose runner is lost is retried, at most three times in all' to say a failed run is also retried with backoff, at most three automatic attempts in all. (3) ARCHITECTURE.md: update the run/retry contract where lost-runner retries are described, so it names the failed-run retry and the retry_after deferral. (4) internal/e2e/run_test.go: the shared e2e config written around line 217-218 gains 'retry_failed_runs: false' inside the server: block, so the existing e2e tests that expect a single failed run -> StateFailed (steps_test.go, rerun_test.go, restart_test.go, completion_test.go, base_branch_test.go, run_test.go) keep their exact behaviour. Add one e2e test only if it is cheap with the existing fake-agent harness (config retry_failed_runs: true, a fake agent that fails once then succeeds, assert the job ends done with 2 runs); if the harness makes this awkward, skip it and note the skip in the commit message. Do not change engine or store logic. Verify with: go build ./... && go test ./internal/e2e/... (run the faster targeted e2e tests if the full suite is too slow; at minimum run the failure-asserting tests listed above) and go vet ./... . Commit message: 'docs: retry failed runs with backoff'."
     }
   ]
 }
