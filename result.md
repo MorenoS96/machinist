@@ -62,3 +62,35 @@ That is realistic (a real agent commits real work) and keeps the test inside its
 **Possible follow-up, out of scope here:** `restoreSavedCheckpoint` in
 `internal/runner/checkpoint.go` could pass `--allow-empty` to `git am` (or skip patches that
 contain no content) so a job that pauses at a gate before any real commit can still resume.
+
+## Review fixes (second pass)
+
+`review.json` verdict `revision_needed`: the two sentences `docs/factory.md` added about a gate
+that closes a loop iteration described the *pre-fix* behaviour, i.e. the opposite of
+`internal/runner/loop.go` and of the tests on this branch. Both were rewritten to match the code:
+
+- the `break_when` bullet now says a resumed run checks the break condition at the end of the
+  iteration it resumes in, and — when it resumes at the first child of a new iteration — straight
+  after the checkpoint restore, before that child runs;
+- item 3 of "How a loop runs" now says the resumed run restores its checkpoint at that first child
+  and evaluates `break_when` there before running it, so a loop whose break condition is already
+  met ends at the gate and the steps after the loop run.
+
+No code changed. I confirmed the shipped behaviour myself, not just from the review: with the
+four-line boundary check in `runLoopStep` removed, `TestLoopGateClosingAnIterationBreaksBeforeTheNextIteration`
+fails with `rev#2:work` executed ("command exited with status 99: extra iteration ran"); with it
+in place the test and `TestLoopGateClosingAnIterationRunsTheNextIterationWhenTheBreakIsNotMet` pass.
+
+Commands run after the doc change:
+
+- `go test -race -run 'TestLoopGate' -v ./internal/e2e` — ok (2 tests)
+- `go test -race ./internal/runner` — ok (121 tests)
+- `go test -race ./...` — ok, 1847 tests in 23 packages
+- `go vet ./...`, `go build ./...`, `gofmt -l $(git ls-files '*.go')` — clean
+- `go run honnef.co/go/tools/cmd/staticcheck@v0.8.2 ./...` — no output
+- `python3 -m unittest discover -s scripts -p 'test_*.py'` (21), `-s deploy/kubernetes` (14),
+  `-s deploy/cloudrun` (5) — all ok
+
+`just check`'s npm steps (`.github/site`, `internal/controlplane/web`) were not run: `just` is not
+installed in this environment and the change touches no JS. `internal/controlplane/web/dist` is
+untouched.
