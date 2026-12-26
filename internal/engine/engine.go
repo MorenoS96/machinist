@@ -23,9 +23,17 @@ import (
 
 const tickInterval = time.Second
 
-// maxAttempts caps the runs of one job. A run only repeats when its runner was
-// lost, so a runner that keeps dying cannot retry a job forever.
+// maxAttempts caps the runs of one job. A run repeats when its runner was lost
+// or when it ended without a report, so a job that keeps failing cannot retry
+// forever.
 const maxAttempts = 3
+
+// retryBackoff is how long a job waits before its next attempt after a run
+// that ended without a report: 30s after the first failure, 60s after the
+// second. Tick runs every second, so a waiting job is queued on a later tick.
+func retryBackoff(attempts int) time.Duration {
+	return time.Duration(attempts) * 30 * time.Second
+}
 
 // ErrInvalidCompletion means a runner sent a state Machinist does not know.
 var ErrInvalidCompletion = errors.New("invalid run completion")
@@ -412,8 +420,19 @@ func (e *Engine) advance(ctx context.Context, ticket tickets.Ticket) error {
 		return err
 	}
 	if attempts >= maxAttempts {
-		message := fmt.Sprintf("Stopped after %d attempts, because the runner was lost each time.", maxAttempts)
+		runs, err := e.Store.Runs(ctx, ticket.ID)
+		if err != nil {
+			return err
+		}
+		message := fmt.Sprintf("Stopped after %d attempts: %s.", maxAttempts, lastFailureReason(runs))
 		return e.apply(ctx, ticket.ID, tickets.StateWorking, tickets.Transition{State: tickets.StateFailed, Message: message})
+	}
+	waiting, err := e.waitingForRetry(ctx, ticket.ID, attempts)
+	if err != nil {
+		return err
+	}
+	if waiting {
+		return nil
 	}
 	cfg := e.configForTicket(ticket.ID, ticket.UpdatedAt)
 	if _, ok := cfg.factory.Preset(ticket.Agent); !ok {
@@ -424,6 +443,48 @@ func (e *Engine) advance(ctx context.Context, ticket tickets.Ticket) error {
 		return nil
 	}
 	return err
+}
+
+// waitingForRetry says whether a job is sitting out the backoff before another
+// attempt after a run that ended without a report. A person's rerun starts at
+// once: it counts as new input, so there are no attempts to space out yet.
+func (e *Engine) waitingForRetry(ctx context.Context, ticketID string, attempts int) (bool, error) {
+	if attempts == 0 {
+		return false, nil
+	}
+	runs, err := e.Store.Runs(ctx, ticketID)
+	if err != nil {
+		return false, err
+	}
+	if len(runs) == 0 {
+		return false, nil
+	}
+	last := runs[len(runs)-1]
+	if (last.Status != tickets.RunFailed && last.Status != tickets.RunTimedOut) || last.EndedAt == nil {
+		return false, nil
+	}
+	return e.now().Before(last.EndedAt.Add(retryBackoff(attempts))), nil
+}
+
+// lastFailureReason says why the job's last run ended badly. A lost runner
+// carries no error text, so it is named as the reason.
+func lastFailureReason(runs []tickets.Run) string {
+	for i := len(runs) - 1; i >= 0; i-- {
+		run := runs[i]
+		if run.Status == tickets.RunSucceeded {
+			continue
+		}
+		for _, stage := range run.Stages {
+			if stage.State == "failed" && strings.TrimSpace(stage.Error) != "" {
+				return strings.TrimSpace(stage.Error)
+			}
+		}
+		if run.Status == tickets.RunInterrupted {
+			return "the runner was lost"
+		}
+		return run.Status
+	}
+	return "no run started"
 }
 
 func missingPresetMessage(preset string) string {
@@ -679,6 +740,15 @@ func (e *Engine) Complete(ctx context.Context, runID string, completion protocol
 		runLoaded = true
 		return nil
 	}
+	// How many runs this job has had decides whether a run that ended with no
+	// report is retried, and what the log says about the attempt.
+	if err := loadRunAndTicket(); err != nil {
+		return err
+	}
+	attempts, err := e.Store.TurnsSinceHuman(ctx, loadedTicket.ID)
+	if err != nil {
+		return err
+	}
 	runFac := e.factoryForRun(runID)
 	if completion.State == tickets.RunWaiting {
 		gateStepName = completion.GateStep
@@ -761,7 +831,7 @@ func (e *Engine) Complete(ctx context.Context, runID string, completion protocol
 				Message: fmt.Sprintf("Gate %q has no timeout and cannot pause an automated job.", gateStepName),
 			}
 		}
-		transition := decide(status, report, reason, pr, e.expectsPullRequest(ticket.Agent))
+		transition := decide(status, report, reason, pr, e.expectsPullRequest(ticket.Agent), attempts)
 		if transition.State == tickets.StateWaiting {
 			if remainingTimeoutMillis != nil {
 				transition.RemainingTimeoutMillis = remainingTimeoutMillis
@@ -782,7 +852,7 @@ func (e *Engine) Complete(ctx context.Context, runID string, completion protocol
 			}
 			transition.Gate = gateInfo
 		}
-		if transition.State == tickets.StateFailed && len(completion.Patch) > 0 {
+		if len(completion.Patch) > 0 && transition.Message != "" && (transition.State == tickets.StateFailed || transition.State == tickets.StateWorking) {
 			transition.Message = sentence(transition.Message) + " " + PatchSaved
 		}
 		if pr != nil && ticket.PRNumber == 0 {
@@ -1316,8 +1386,9 @@ func (e *Engine) expectsPullRequest(pipeline string) bool {
 }
 
 // decide is the state table for the end of a run. A job ends done (with a pull
-// request or without one), waiting at a gate, or failed.
-func decide(status string, report *protocol.Report, reason string, pr *PR, expectsPR bool) tickets.Transition {
+// request or without one), waiting at a gate, failed, or, when the run ended
+// without a report, working, so advance queues another attempt.
+func decide(status string, report *protocol.Report, reason string, pr *PR, expectsPR bool, attempts int) tickets.Transition {
 	transition := tickets.Transition{}
 	if pr != nil {
 		transition.PRNumber = pr.Number
@@ -1339,8 +1410,8 @@ func decide(status string, report *protocol.Report, reason string, pr *PR, expec
 		return transition
 	}
 	if status != tickets.RunSucceeded {
-		transition.State = tickets.StateFailed
 		if report != nil {
+			transition.State = tickets.StateFailed
 			transition.Report = report.Outcome + ": " + report.Summary
 			transition.Message = report.Summary
 			return transition
@@ -1348,7 +1419,15 @@ func decide(status string, report *protocol.Report, reason string, pr *PR, expec
 		if reason == "" {
 			reason = status
 		}
-		transition.Message = "The run ended without a report: " + reason
+		// Nothing reported what happened, so the job has not been judged. The
+		// attempt cap stops the retries once every attempt has failed this way.
+		if attempts >= maxAttempts {
+			transition.State = tickets.StateFailed
+			transition.Message = fmt.Sprintf("Stopped after %d attempts: %s.", maxAttempts, reason)
+			return transition
+		}
+		transition.State = tickets.StateWorking
+		transition.Message = fmt.Sprintf("Attempt %d of %d failed: %s. Retrying in %ds.", attempts, maxAttempts, reason, int(retryBackoff(attempts).Seconds()))
 		return transition
 	}
 	if report == nil {

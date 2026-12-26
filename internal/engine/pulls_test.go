@@ -531,10 +531,7 @@ func TestFailedRerunAfterMergedPRDoesNotReattachHistoricalPR(t *testing.T) {
 		reviewCalls++
 		return tickets.Reviews{Count: 1}, nil
 	}
-	req := assignRun(t, e)
-	if err := e.Complete(t.Context(), req.RunID, protocol.Completion{State: tickets.RunFailed, Error: "tests failed"}); err != nil {
-		t.Fatal(err)
-	}
+	runToTheCap(t, e, ticket.ID, protocol.Completion{State: tickets.RunFailed, Error: "tests failed"})
 
 	got := ticketOf(t, e, ticket.ID)
 	if got.State != tickets.StateFailed || got.PRNumber != 0 || got.PRState != "" || got.MergedAt != nil {
@@ -701,10 +698,7 @@ func TestRerunAfterEndedPRHandlesNewPRAndMultipleReruns(t *testing.T) {
 			t.Fatal(err)
 		}
 		github.pr = PR{Number: 43}
-		req := assignRun(t, e)
-		if err := e.Complete(t.Context(), req.RunID, protocol.Completion{State: tickets.RunFailed, Error: "ci failed"}); err != nil {
-			t.Fatal(err)
-		}
+		runToTheCap(t, e, ticket.ID, protocol.Completion{State: tickets.RunFailed, Error: "ci failed"})
 		got := ticketOf(t, e, ticket.ID)
 		if got.State != tickets.StateFailed || got.PRNumber != 43 {
 			t.Fatalf("after failed rerun with new open PR: %+v", got)
@@ -727,10 +721,7 @@ func TestRerunAfterEndedPRHandlesNewPRAndMultipleReruns(t *testing.T) {
 		if _, err := e.Store.Rerun(t.Context(), ticket.ID, "alice"); err != nil {
 			t.Fatal(err)
 		}
-		req := assignRun(t, e)
-		if err := e.Complete(t.Context(), req.RunID, protocol.Completion{State: tickets.RunFailed, Error: "boom"}); err != nil {
-			t.Fatal(err)
-		}
+		runToTheCap(t, e, ticket.ID, protocol.Completion{State: tickets.RunFailed, Error: "boom"})
 		if got := ticketOf(t, e, ticket.ID); got.State != tickets.StateFailed || got.PRNumber != 0 {
 			t.Fatalf("after first rerun: %+v", got)
 		}
@@ -740,7 +731,7 @@ func TestRerunAfterEndedPRHandlesNewPRAndMultipleReruns(t *testing.T) {
 		if _, err := e.Store.Rerun(t.Context(), ticket.ID, "alice"); err != nil {
 			t.Fatal(err)
 		}
-		req = assignRun(t, e)
+		req := assignRun(t, e)
 		if err := e.Complete(t.Context(), req.RunID, succeed(protocol.OutcomeNoChange, "Still nothing")); err != nil {
 			t.Fatal(err)
 		}

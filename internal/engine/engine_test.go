@@ -3,6 +3,7 @@ package engine
 import (
 	"context"
 	"errors"
+	"fmt"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -296,9 +297,9 @@ func TestReportRows(t *testing.T) {
 		{"failed report", succeed("failed", "Tests cannot run"), nil, tickets.StateFailed, "Tests cannot run"},
 		{"no report", protocol.Completion{State: tickets.RunSucceeded}, nil, tickets.StateFailed, "The run ended without a report: succeeded"},
 		{"malformed report", succeed("complete", "old"), nil, tickets.StateFailed, "The run ended without a report: report outcome"},
-		{"run failed", protocol.Completion{State: tickets.RunFailed, Error: "exit 7"}, nil, tickets.StateFailed, "The run ended without a report: exit 7"},
+		{"run failed", protocol.Completion{State: tickets.RunFailed, Error: "exit 7"}, nil, tickets.StateWorking, "Attempt 1 of 3 failed: exit 7"},
 		{"run failed with report", protocol.Completion{State: tickets.RunFailed, Error: "step check: exit 1", Report: &protocol.Report{Outcome: protocol.OutcomeFailed, Summary: "Check test failed: https://ci.example.test/1"}}, found, tickets.StateFailed, "Check test failed: https://ci.example.test/1"},
-		{"deadline", protocol.Completion{State: tickets.RunTimedOut, Error: "command exceeded timeout"}, nil, tickets.StateFailed, "The run ended without a report: command exceeded"},
+		{"deadline", protocol.Completion{State: tickets.RunTimedOut, Error: "command exceeded timeout"}, nil, tickets.StateWorking, "Attempt 1 of 3 failed: command exceeded"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			e := newEngine(t)
@@ -332,10 +333,7 @@ func TestAutomationNeverWaitsForAPerson(t *testing.T) {
 	for _, completion := range []protocol.Completion{succeed("failed", "Broken"), succeed("pr_ready", "Opened"), {State: tickets.RunFailed, Error: "exit 1"}} {
 		e := newEngine(t)
 		ticket := newTicket(t, e, "schedule:nightly")
-		request := assignRun(t, e)
-		if err := e.Complete(t.Context(), request.RunID, completion); err != nil {
-			t.Fatal(err)
-		}
+		runToTheCap(t, e, ticket.ID, completion)
 		if got := state(t, e, ticket.ID); got != tickets.StateFailed {
 			t.Fatalf("%+v: state = %s", completion, got)
 		}
@@ -352,7 +350,7 @@ func TestAFailedRunWithAPatchSaysHowToRecoverTheChange(t *testing.T) {
 	if err := e.Complete(t.Context(), request.RunID, completion); err != nil {
 		t.Fatal(err)
 	}
-	want := "The run ended without a report: step publish: GitHub rejected the push. " + PatchSaved
+	want := "Attempt 1 of 3 failed: step publish: GitHub rejected the push. Retrying in 30s. " + PatchSaved
 	if message := lastMessage(t, e, ticket.ID); message != want {
 		t.Fatalf("message = %q\nwant %q", message, want)
 	}
@@ -451,6 +449,228 @@ func TestALostRunnerIsRetriedAtMostThreeTimes(t *testing.T) {
 	}
 	if message := lastMessage(t, e, ticket.ID); !strings.Contains(message, "Stopped after 3 attempts") {
 		t.Fatalf("message = %q", message)
+	}
+}
+
+// A runner that dies does not report anything, so the stop message names what
+// the last attempt did: the runner was lost.
+func TestALostRunnerStopMessageNamesTheReason(t *testing.T) {
+	e := newEngine(t)
+	clock(e, time.Date(2026, 12, 26, 10, 0, 0, 0, time.UTC))
+	ticket := newTicket(t, e, "api")
+	for range maxAttempts {
+		request := assignRun(t, e)
+		if _, err := e.Store.InterruptRun(t.Context(), request.RunID); err != nil {
+			t.Fatal(err)
+		}
+		if err := e.Tick(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got := state(t, e, ticket.ID); got != tickets.StateFailed {
+		t.Fatalf("state = %s", got)
+	}
+	if message := lastMessage(t, e, ticket.ID); !strings.HasPrefix(message, "Stopped after 3 attempts: the runner was lost") {
+		t.Fatalf("message = %q", message)
+	}
+}
+
+// clock makes the engine and the store tell the same time and returns a
+// function that moves it forward, so a test can watch a backoff pass.
+func clock(e *Engine, start time.Time) func(time.Duration) {
+	now := start
+	read := func() time.Time { return now }
+	e.now = read
+	e.Store.SetClock(read)
+	return func(d time.Duration) { now = now.Add(d) }
+}
+
+// runToTheCap runs a job until the attempt cap ends it. A run that ends
+// without a report is retried, so a test that wants the job failed has to let
+// the attempts happen; the clock moves past every backoff to keep that quick.
+func runToTheCap(t *testing.T, e *Engine, ticketID string, completion protocol.Completion) {
+	advance := clock(e, e.now())
+	for attempt := 1; attempt <= maxAttempts; attempt++ {
+		if state(t, e, ticketID) != tickets.StateWorking {
+			return
+		}
+		request := assignRun(t, e)
+		if err := e.Complete(t.Context(), request.RunID, completion); err != nil {
+			t.Fatal(err)
+		}
+		advance(90 * time.Second)
+	}
+}
+
+// A run that ended without a report says nothing about the work, so the job is
+// tried again instead of failing.
+func TestARunWithoutAReportIsRetried(t *testing.T) {
+	for _, status := range []string{tickets.RunFailed, tickets.RunTimedOut} {
+		e := newEngine(t)
+		now := clock(e, time.Date(2026, 12, 26, 10, 0, 0, 0, time.UTC))
+		ticket := newTicket(t, e, "api")
+		first := assignRun(t, e)
+		if err := e.Complete(t.Context(), first.RunID, protocol.Completion{State: status, Error: "exit 7"}); err != nil {
+			t.Fatal(err)
+		}
+		if got := state(t, e, ticket.ID); got != tickets.StateWorking {
+			t.Fatalf("%s: state = %s", status, got)
+		}
+		if message := lastMessage(t, e, ticket.ID); message != "Attempt 1 of 3 failed: exit 7. Retrying in 30s." {
+			t.Fatalf("%s: message = %q", status, message)
+		}
+		// The retry waits for the backoff: 30s after the first failure.
+		if err := e.Tick(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		if request, err := e.Assign(t.Context(), "runner-1", []string{"steps"}, nil, false); err != nil || request != nil {
+			t.Fatalf("%s: retry queued before the backoff: %+v, err = %v", status, request, err)
+		}
+		if err := e.Tick(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		now(30 * time.Second)
+		second := assignRun(t, e)
+		if second.RunID == first.RunID {
+			t.Fatalf("%s: the retry reused run %s", status, first.RunID)
+		}
+		if err := e.Complete(t.Context(), second.RunID, protocol.Completion{State: status, Error: "exit 8"}); err != nil {
+			t.Fatal(err)
+		}
+		if message := lastMessage(t, e, ticket.ID); message != "Attempt 2 of 3 failed: exit 8. Retrying in 60s." {
+			t.Fatalf("%s: message = %q", status, message)
+		}
+		if got := state(t, e, ticket.ID); got != tickets.StateWorking {
+			t.Fatalf("%s: state = %s", status, got)
+		}
+	}
+}
+
+// The second attempt waits longer than the first: 30s, then 60s.
+func TestTheRetryBackoffGrowsWithEachAttempt(t *testing.T) {
+	e := newEngine(t)
+	now := clock(e, time.Date(2026, 12, 26, 10, 0, 0, 0, time.UTC))
+	ticket := newTicket(t, e, "api")
+	request := assignRun(t, e)
+	var err error
+	for attempt, delay := range []time.Duration{30 * time.Second, 60 * time.Second} {
+		if err := e.Complete(t.Context(), request.RunID, protocol.Completion{State: tickets.RunFailed, Error: fmt.Sprintf("exit %d", attempt)}); err != nil {
+			t.Fatal(err)
+		}
+		if message := lastMessage(t, e, ticket.ID); !strings.Contains(message, fmt.Sprintf("Retrying in %ds.", int(delay.Seconds()))) {
+			t.Fatalf("attempt %d: message = %q", attempt+1, message)
+		}
+		if err := e.Tick(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		if queued, err := e.Assign(t.Context(), "runner-1", []string{"steps"}, nil, false); err != nil || queued != nil {
+			t.Fatalf("attempt %d: retry queued at the failure, before the %v backoff: %+v, err = %v", attempt+1, delay, queued, err)
+		}
+		now(delay / 2)
+		if err := e.Tick(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		if queued, err := e.Assign(t.Context(), "runner-1", []string{"steps"}, nil, false); err != nil || queued != nil {
+			t.Fatalf("attempt %d: retry queued after %v of the %v backoff: %+v, err = %v", attempt+1, delay/2, delay, queued, err)
+		}
+		now(delay / 2)
+		if err := e.Tick(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		request, err = e.Assign(t.Context(), "runner-1", []string{"steps"}, nil, false)
+		if err != nil || request == nil {
+			t.Fatalf("attempt %d: no retry after the %v backoff: %+v, err = %v", attempt+1, delay, request, err)
+		}
+		if got := state(t, e, ticket.ID); got != tickets.StateWorking {
+			t.Fatalf("attempt %d: state = %s", attempt+1, got)
+		}
+	}
+}
+
+// Three runs that end without a report exhaust the attempt cap and fail the
+// job, and the retry never resets the counter: three runs in all.
+func TestThreeRunsWithoutAReportFailTheJob(t *testing.T) {
+	e := newEngine(t)
+	now := clock(e, time.Date(2026, 12, 26, 10, 0, 0, 0, time.UTC))
+	ticket := newTicket(t, e, "api")
+	for attempt := 1; attempt <= maxAttempts; attempt++ {
+		request := assignRun(t, e)
+		if err := e.Complete(t.Context(), request.RunID, protocol.Completion{State: tickets.RunTimedOut, Error: fmt.Sprintf("exit %d", attempt)}); err != nil {
+			t.Fatal(err)
+		}
+		if attempt < maxAttempts {
+			if got := state(t, e, ticket.ID); got != tickets.StateWorking {
+				t.Fatalf("attempt %d: state = %s", attempt, got)
+			}
+			now(90 * time.Second) // far past the backoff for this attempt
+		}
+	}
+	if got := state(t, e, ticket.ID); got != tickets.StateFailed {
+		t.Fatalf("state = %s", got)
+	}
+	message := lastMessage(t, e, ticket.ID)
+	if !strings.HasPrefix(message, "Stopped after 3 attempts") || !strings.Contains(message, "exit 3") {
+		t.Fatalf("message = %q", message)
+	}
+	runs, err := e.Store.Runs(t.Context(), ticket.ID)
+	if err != nil || len(runs) != maxAttempts {
+		t.Fatalf("runs = %d, err = %v", len(runs), err)
+	}
+}
+
+// A run the agent itself reported as failed is an answer, not an infra
+// failure, so it ends the job at once.
+func TestAReportedFailureIsNotRetried(t *testing.T) {
+	e := newEngine(t)
+	clock(e, time.Date(2026, 12, 26, 10, 0, 0, 0, time.UTC))
+	ticket := newTicket(t, e, "api")
+	request := assignRun(t, e)
+	if err := e.Complete(t.Context(), request.RunID, succeed("failed", "Check test failed")); err != nil {
+		t.Fatal(err)
+	}
+	if got := state(t, e, ticket.ID); got != tickets.StateFailed {
+		t.Fatalf("state = %s", got)
+	}
+	for range maxAttempts {
+		if err := e.Tick(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		if queued, err := e.Assign(t.Context(), "runner-1", []string{"steps"}, nil, false); err != nil || queued != nil {
+			t.Fatalf("a reported failure was retried: %+v, err = %v", queued, err)
+		}
+	}
+	runs, err := e.Store.Runs(t.Context(), ticket.ID)
+	if err != nil || len(runs) != 1 {
+		t.Fatalf("runs = %d, err = %v", len(runs), err)
+	}
+}
+
+// A person's rerun starts at once; the backoff only spaces out automatic
+// retries.
+func TestAHumanRerunDoesNotWaitForTheBackoff(t *testing.T) {
+	e := newEngine(t)
+	now := clock(e, time.Date(2026, 12, 26, 10, 0, 0, 0, time.UTC))
+	ticket := newTicket(t, e, "api")
+	for attempt := 1; attempt <= maxAttempts; attempt++ {
+		request := assignRun(t, e)
+		if err := e.Complete(t.Context(), request.RunID, protocol.Completion{State: tickets.RunFailed, Error: "exit 1"}); err != nil {
+			t.Fatal(err)
+		}
+		if attempt < maxAttempts {
+			now(90 * time.Second)
+		}
+	}
+	if got := state(t, e, ticket.ID); got != tickets.StateFailed {
+		t.Fatalf("state = %s", got)
+	}
+	if _, err := e.Store.Rerun(t.Context(), ticket.ID, "alice"); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.Tick(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if queued, err := e.Assign(t.Context(), "runner-1", []string{"steps"}, nil, false); err != nil || queued == nil {
+		t.Fatalf("the human rerun waited for the backoff: %+v, err = %v", queued, err)
 	}
 }
 
