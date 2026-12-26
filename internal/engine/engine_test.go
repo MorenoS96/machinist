@@ -674,6 +674,42 @@ func TestAHumanRerunDoesNotWaitForTheBackoff(t *testing.T) {
 	}
 }
 
+// Input that lands while a run is in flight is not a request for another
+// attempt. The run that just failed was still attempt 1, and its retry waits
+// out the backoff the log promises.
+func TestInputDuringTheRunDoesNotMakeTheRetryAttemptZero(t *testing.T) {
+	for _, kind := range []string{tickets.EntryComment, tickets.EntryCI} {
+		e := newEngine(t)
+		now := clock(e, time.Date(2026, 12, 26, 10, 0, 0, 0, time.UTC))
+		ticket := newTicket(t, e, "api")
+		first := assignRun(t, e)
+		if _, _, err := e.Store.AddInput(t.Context(), ticket.ID, tickets.Input{Kind: kind, Author: "alice", Body: "One more thing"}); err != nil {
+			t.Fatalf("%s: AddInput: %v", kind, err)
+		}
+		now(time.Second) // the run outlives the input
+		if err := e.Complete(t.Context(), first.RunID, protocol.Completion{State: tickets.RunFailed, Error: "exit 9"}); err != nil {
+			t.Fatal(err)
+		}
+		if message := lastMessage(t, e, ticket.ID); message != "Attempt 1 of 3 failed: exit 9. Retrying in 30s." {
+			t.Fatalf("%s: message = %q", kind, message)
+		}
+		if err := e.Tick(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		if queued, err := e.Assign(t.Context(), "runner-1", []string{"steps"}, nil, false); err != nil || queued != nil {
+			t.Fatalf("%s: retry queued before the 30s backoff: %+v, err = %v", kind, queued, err)
+		}
+		now(30 * time.Second)
+		second := assignRun(t, e)
+		if second.RunID == first.RunID {
+			t.Fatalf("%s: the retry reused run %s", kind, first.RunID)
+		}
+		if got := state(t, e, ticket.ID); got != tickets.StateWorking {
+			t.Fatalf("%s: state = %s", kind, got)
+		}
+	}
+}
+
 func TestEveryJobEndsDoneOrFailed(t *testing.T) {
 	for _, outcome := range []string{"pr_ready", "no_change", "failed"} {
 		e := newEngine(t)

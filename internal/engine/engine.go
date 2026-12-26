@@ -35,6 +35,16 @@ func retryBackoff(attempts int) time.Duration {
 	return time.Duration(attempts) * 30 * time.Second
 }
 
+// retryAttempt numbers the run that just ended. TurnsSinceHuman is 0 while an
+// input has not reached a run yet, so a comment that landed during the run
+// would otherwise make the attempt zero. The run that ended was an attempt.
+func retryAttempt(attempts int) int {
+	if attempts < 1 {
+		return 1
+	}
+	return attempts
+}
+
 // ErrInvalidCompletion means a runner sent a state Machinist does not know.
 var ErrInvalidCompletion = errors.New("invalid run completion")
 
@@ -448,10 +458,9 @@ func (e *Engine) advance(ctx context.Context, ticket tickets.Ticket) error {
 // waitingForRetry says whether a job is sitting out the backoff before another
 // attempt after a run that ended without a report. A person's rerun starts at
 // once: it counts as new input, so there are no attempts to space out yet.
+// Input that landed while the failed run was running is nobody's rerun, so the
+// retry still backs off.
 func (e *Engine) waitingForRetry(ctx context.Context, ticketID string, attempts int) (bool, error) {
-	if attempts == 0 {
-		return false, nil
-	}
 	runs, err := e.Store.Runs(ctx, ticketID)
 	if err != nil {
 		return false, err
@@ -463,7 +472,37 @@ func (e *Engine) waitingForRetry(ctx context.Context, ticketID string, attempts 
 	if (last.Status != tickets.RunFailed && last.Status != tickets.RunTimedOut) || last.EndedAt == nil {
 		return false, nil
 	}
-	return e.now().Before(last.EndedAt.Add(retryBackoff(attempts))), nil
+	attempt := retryAttempt(attempts)
+	if attempts < 1 {
+		// TurnsSinceHuman is 0 because an input has not reached a run yet. If it
+		// landed after the failed run ended, a person asked for this attempt, so
+		// it starts at once.
+		landedDuringRun, err := e.inputLandedDuringRun(ctx, ticketID, last)
+		if err != nil {
+			return false, err
+		}
+		if !landedDuringRun {
+			return false, nil
+		}
+	}
+	return e.now().Before(last.EndedAt.Add(retryBackoff(attempt))), nil
+}
+
+// inputLandedDuringRun says whether the ticket's newest input arrived while the
+// run that failed was running. Input that landed after it ended is a person
+// asking for another attempt; input that landed during it asked for nothing.
+func (e *Engine) inputLandedDuringRun(ctx context.Context, ticketID string, run tickets.Run) (bool, error) {
+	entries, err := e.Store.Entries(ctx, ticketID)
+	if err != nil {
+		return false, err
+	}
+	for i := len(entries) - 1; i >= 0; i-- {
+		switch entries[i].Kind {
+		case tickets.EntryRequest, tickets.EntryComment, tickets.EntryReview, tickets.EntryCI:
+			return entries[i].CreatedAt.Before(*run.EndedAt), nil
+		}
+	}
+	return false, nil
 }
 
 // lastFailureReason says why the job's last run ended badly. A lost runner
@@ -1426,8 +1465,9 @@ func decide(status string, report *protocol.Report, reason string, pr *PR, expec
 			transition.Message = fmt.Sprintf("Stopped after %d attempts: %s.", maxAttempts, reason)
 			return transition
 		}
+		attempt := retryAttempt(attempts)
 		transition.State = tickets.StateWorking
-		transition.Message = fmt.Sprintf("Attempt %d of %d failed: %s. Retrying in %ds.", attempts, maxAttempts, reason, int(retryBackoff(attempts).Seconds()))
+		transition.Message = fmt.Sprintf("Attempt %d of %d failed: %s. Retrying in %ds.", attempt, maxAttempts, reason, int(retryBackoff(attempt).Seconds()))
 		return transition
 	}
 	if report == nil {
