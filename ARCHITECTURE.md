@@ -131,10 +131,13 @@ needs a person, or fails. See [Factory files](docs/factory.md#pipelines).
 | `waiting` | Paused at a human approval gate with a saved checkpoint; runner slot is free until approved, denied, cancelled, or timed out |
 | `pr_ready` | A pull request is open and no run is active |
 | `done` | Finished with no open pull request |
-| `failed` | A step failed, a gate checkpoint could not be saved, an automation hit a gate without a timeout, the pipeline is gone, or the runner was lost three times |
+| `failed` | A step failed, a gate checkpoint could not be saved, an automation hit a gate without a timeout, the pipeline is gone, or the job used up its three attempts |
 | `cancelled` | Someone cancelled or denied the job, or a gate timed out. Its pull request stays open |
 
-A run whose runner is lost is retried up to three times in all. Each run has a deadline from
+A run whose runner is lost, or that ended with no report at all, is retried up to three times in
+all. A retried run waits 30 seconds after the first failure and 60 after the second before the
+engine queues another attempt. A run the agent reported as failed is not retried. Each run has a
+deadline from
 the pipeline's `timeout` or `server.run_timeout`. A step that prints nothing for its
 `idle_timeout` (15 minutes by default) is stopped so a hung agent frees its slot. Machinist
 records tokens and cost reported by agents, but does not enforce a spend cap. Use your model

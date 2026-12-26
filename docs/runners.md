@@ -238,3 +238,12 @@ A run has a 10-minute lease, renewed every 30 seconds. If a runner dies, the lea
 the run is marked interrupted, and the job starts again from the first step on any runner.
 Until then the old steps can overlap with the new run. Git then rejects the push from
 whichever falls behind. Unpushed work is lost.
+
+A run that ends without a report is retried the same way. A step that errored or a run that
+timed out leaves the job working, and the engine queues another attempt 30 seconds after the
+failure, then 60 after the next one. A run the agent reported as failed is not retried, because
+that report is an answer. The job fails when its three attempts are used up, and the log says
+what the last attempt did.
+
+Either retry starts from the first step. A failed run clears its checkpoint, and resuming from
+the failed step is the rerun API's job, described in [Run API](run-api.md).
