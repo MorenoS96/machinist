@@ -170,6 +170,10 @@ func stepEnvironment(options WorkspaceOptions, control string) ([]string, error)
 		environment = append(environment, "MACHINIST_INPUT_"+strings.ToUpper(name)+"="+value)
 	}
 	if request.Repository != "" {
+		// `gh repo clone` of a fork adds an `upstream` remote marked gh-resolved
+		// base, so gh would open pull requests against the parent repository.
+		// Pin every gh call in a step to the job's own repository.
+		environment = append(environment, "GH_REPO="+request.Repository)
 		github, err := githubauth.GitHubEnvironment(options.GitHubToken, request.Repository)
 		if err != nil {
 			return nil, err
