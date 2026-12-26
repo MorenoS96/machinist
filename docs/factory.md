@@ -336,7 +336,8 @@ Fields and syntax rules:
   loop when the top-level string field `key` equals `value`. A missing file, bad JSON, or another
   value keeps the loop going. `file` must match the control file name rules (no `/`, no `..`).
   A run resumed inside a loop checks it again at the end of the iteration it resumes in, once that
-  iteration's children have run.
+  iteration's children have run, and — when it resumes at the first child of a new iteration —
+  straight after the checkpoint restore, before that child runs.
 - `on_exhaust` decides what happens when the loop reaches `max_iterations` without a break:
   `fail` (the default) fails the job at the loop step, `continue` records the loop as
   finished-without-break and runs the steps after it.
@@ -355,8 +356,9 @@ How a loop runs:
 3. A `gate:` child pauses the job exactly like a top-level gate. Approving resumes at the step
    after the gate: its next sibling, the first child of the next iteration, or — when the gate
    closes the last iteration — the first step after the loop. When the gate closes an iteration,
-   the resumed run restores its checkpoint at that first child, so `break_when` is read before the
-   paused iteration's control files are back and the loop body runs one more iteration.
+   the resumed run restores its checkpoint at that first child and evaluates `break_when` there
+   before running it, so a loop whose break condition is already met ends at the gate and the
+   steps after the loop run.
 
 ### Triggers and `on_merge`
 
