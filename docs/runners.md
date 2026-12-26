@@ -236,5 +236,8 @@ runner that asks for work again comes back.
 
 A run has a 10-minute lease, renewed every 30 seconds. If a runner dies, the lease expires,
 the run is marked interrupted, and the job starts again from the first step on any runner.
-Until then the old steps can overlap with the new run. Git then rejects the push from
-whichever falls behind. Unpushed work is lost.
+Any run that ends without a report is retried the same way, after 30s and then 60s, at most
+three attempts in all. A run the agent reported as failed is not retried. A retry runs the
+first step again because checkpoints are cleared when a run fails; resuming from the failed
+step is the [run API](run-api.md)'s job. Until then the old steps can overlap with the new run.
+Git then rejects the push from whichever falls behind. Unpushed work is lost.
