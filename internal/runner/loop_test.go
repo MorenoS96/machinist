@@ -259,6 +259,99 @@ func TestStepIndexResolvesLoopPaths(t *testing.T) {
 	}
 }
 
+// loopGateLastChildRequest builds a preset whose loop ends with a gate, so an
+// iteration is closed by the gate itself.
+func loopGateLastChildRequest(bare string, workRun string) RunRequest {
+	return stepsRequest(
+		Step{Name: "checkout", Run: checkoutScript(bare)},
+		loopStep("rev", 3, LoopExhaustContinue,
+			Step{Name: "work", Run: workRun},
+			Step{Name: "approve", Gate: &Gate{Message: "Go?"}},
+		),
+		Step{Name: "after", Run: `echo done > "$MACHINIST_DIR/after"`},
+	)
+}
+
+func TestLoopGateClosingAnIterationBreaksBeforeTheNextIteration(t *testing.T) {
+	bare := initBareRemote(t)
+
+	// The gate pauses at the end of iteration 1 with the break condition met.
+	res1, _ := run(t, loopGateLastChildRequest(bare, `printf '{"verdict":"accepted"}' > "$MACHINIST_DIR/review.json"`))
+	if res1.State != StateWaiting || res1.GateStep != "rev#1:approve" {
+		t.Fatalf("res1 = %+v", res1)
+	}
+	if res1.Checkpoint == nil {
+		t.Fatal("res1 has no checkpoint")
+	}
+
+	// The control plane resumes at the first child of the next iteration. The
+	// restored checkpoint already says "accepted", so iteration 2 must not run
+	// and the step after the loop must.
+	resumed := loopGateLastChildRequest(bare, `echo "extra iteration ran" >&2; exit 99`)
+	resumed.ResumeFromStep = "rev#2:work"
+	resumed.Checkpoint = res1.Checkpoint
+	res2, workspace := run(t, resumed)
+	if res2.State != StateSucceeded {
+		t.Fatalf("res2 = %+v", res2)
+	}
+	want := []string{"checkout", "rev#1:work", "rev#1:approve", "after"}
+	if got := strings.Join(stageNames(res2), ","); got != strings.Join(want, ",") {
+		t.Fatalf("res2 stages = %s, want %s", got, strings.Join(want, ","))
+	}
+	wantStates := map[string]string{
+		"checkout":      string(StateSucceeded),
+		"rev#1:work":    protocol.StageSkipped,
+		"rev#1:approve": protocol.StageSkipped,
+		"after":         string(StateSucceeded),
+	}
+	for _, stage := range res2.Stages {
+		if stage.State != wantStates[stage.Name] {
+			t.Fatalf("res2 stage %s state = %q, want %q", stage.Name, stage.State, wantStates[stage.Name])
+		}
+		if stage.State == protocol.StageSkipped && stage.Name != "checkout" && stage.Outcome != protocol.StageOutcomeResumed {
+			t.Fatalf("res2 stage %s outcome = %q, want resumed", stage.Name, stage.Outcome)
+		}
+	}
+	if body, err := os.ReadFile(filepath.Join(workspace.Control, "after")); err != nil || strings.TrimSpace(string(body)) != "done" {
+		t.Fatalf("after step did not run: %q, err = %v", body, err)
+	}
+}
+
+func TestLoopGateClosingAnIterationRunsTheNextIterationWhenTheBreakIsNotMet(t *testing.T) {
+	bare := initBareRemote(t)
+
+	res1, _ := run(t, loopGateLastChildRequest(bare, `printf '{"verdict":"revision_needed"}' > "$MACHINIST_DIR/review.json"`))
+	if res1.State != StateWaiting || res1.GateStep != "rev#1:approve" || res1.Checkpoint == nil {
+		t.Fatalf("res1 = %+v", res1)
+	}
+
+	// The break condition is not met, so resuming at rev#2:work must actually
+	// run iteration 2 and pause again at its gate.
+	resumed := loopGateLastChildRequest(bare, `printf 'iteration 2\n' > "$MACHINIST_DIR/iteration2"`)
+	resumed.ResumeFromStep = "rev#2:work"
+	resumed.Checkpoint = res1.Checkpoint
+	res2, workspace := run(t, resumed)
+	if res2.State != StateWaiting || res2.GateStep != "rev#2:approve" {
+		t.Fatalf("res2 = %+v", res2)
+	}
+	// The run paused again, so the step after the loop is skipped, not run.
+	want := []string{"checkout", "rev#1:work", "rev#1:approve", "rev#2:work", "rev#2:approve", "after"}
+	if got := strings.Join(stageNames(res2), ","); got != strings.Join(want, ",") {
+		t.Fatalf("res2 stages = %s, want %s", got, strings.Join(want, ","))
+	}
+	for _, stage := range res2.Stages {
+		if stage.Name == "rev#2:work" && stage.State != string(StateSucceeded) {
+			t.Fatalf("res2 stage %s state = %q, want succeeded", stage.Name, stage.State)
+		}
+		if stage.Name == "after" && stage.State != protocol.StageSkipped {
+			t.Fatalf("res2 stage %s state = %q, want skipped", stage.Name, stage.State)
+		}
+	}
+	if body, err := os.ReadFile(filepath.Join(workspace.Control, "iteration2")); err != nil || !strings.Contains(string(body), "iteration 2") {
+		t.Fatalf("iteration 2 did not run: %q, err = %v", body, err)
+	}
+}
+
 func TestLoopGatePausesAtStepPathAndResumesInSameIteration(t *testing.T) {
 	bare := initBareRemote(t)
 	request := func(workRun, prepRun, finishRun string) RunRequest {

@@ -126,6 +126,10 @@ func runLoopStep(ctx context.Context, request RunRequest, step Step, index int, 
 					return out
 				}
 				restored = true
+				// A gate-ending iteration skips the break check below, so re-test it here, after the checkpoint that holds review.json is restored and before the child runs.
+				if iteration > 1 && resume.childIdx == 0 && loopBreakMet(workspace.Control, loop.BreakWhen) {
+					return out
+				}
 			}
 			switch {
 			case childStep.Gate != nil:
