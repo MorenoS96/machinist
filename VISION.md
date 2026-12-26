@@ -110,6 +110,9 @@ Built and merged:
   issue is unassigned or leaves In Progress.
 - Webhook notifications (`notify.webhook` and `server.public_url`) posting concise
   Slack-compatible alerts when a job pauses at an approval gate, needs a person, or fails.
-- Runs that stall stop. A step that prints nothing for its `idle_timeout` is stopped. A run
-  that ends without a report, including one whose runner was lost, is retried after 30s and
-  then 60s, at most three attempts in all. A run the agent reported as failed is not retried.
+- Runs that stall stop. A step that prints nothing for its `idle_timeout` is stopped, and a
+  run whose runner is lost is retried, at most three times in all.
+- Runs that fail without saying why are retried. A run that ends with no report, a step that
+  errored or a run that timed out, starts again after 30 seconds and then 60, and the job fails
+  when its three attempts are used up. A run the agent itself reported as failed is not retried:
+  that is an answer, not an infrastructure failure.

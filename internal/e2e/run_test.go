@@ -688,10 +688,11 @@ func TestARejectedPushFailsTheJob(t *testing.T) {
 		t.Fatalf("merged = %v", merged)
 	}
 	runs, err := s.store.Runs(t.Context(), ticket.ID)
-	if err != nil || len(runs) != 1 {
+	if err != nil || len(runs) != 3 {
 		t.Fatalf("runs = %+v, err = %v", runs, err)
 	}
-	if got := stepStates(runs[0]); got != "checkout=succeeded implement=succeeded publish=failed merge-gate="+protocol.StageSkipped+" merge="+protocol.StageSkipped {
+	lastRun := runs[len(runs)-1]
+	if got := stepStates(lastRun); got != "checkout=succeeded implement=succeeded publish=failed merge-gate="+protocol.StageSkipped+" merge="+protocol.StageSkipped {
 		t.Fatalf("steps = %s", got)
 	}
 	entries, err := s.store.Entries(t.Context(), ticket.ID)
@@ -707,11 +708,11 @@ func TestARejectedPushFailsTheJob(t *testing.T) {
 	if view := s.job(t, ticket.ID); view.PRNumber != 0 {
 		t.Fatalf("job = %+v", view)
 	}
-	if !strings.HasSuffix(last, engine.PatchSaved) || !runs[0].Patch {
-		t.Fatalf("the result does not say the change is saved: %s (run %+v)", last, runs[0])
+	if !strings.HasSuffix(last, engine.PatchSaved) || !lastRun.Patch {
+		t.Fatalf("the result does not say the change is saved: %s (run %+v)", last, lastRun)
 	}
-	s.waitForCleanup(t, runs[0].ID)
-	status, patch := s.call(t, http.MethodGet, "/api/v1/runs/"+runs[0].ID+"/patch", nil)
+	s.waitForCleanup(t, lastRun.ID)
+	status, patch := s.call(t, http.MethodGet, "/api/v1/runs/"+lastRun.ID+"/patch", nil)
 	if status != http.StatusOK || !strings.Contains(string(patch), "Subject: [PATCH] Use Postgres") || !strings.Contains(string(patch), "+postgres") {
 		t.Fatalf("status = %d, patch:\n%s", status, patch)
 	}

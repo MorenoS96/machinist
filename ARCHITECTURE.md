@@ -134,9 +134,9 @@ needs a person, or fails. See [Factory files](docs/factory.md#pipelines).
 | `failed` | A step failed and the job used up its three attempts, a gate checkpoint could not be saved, an automation hit a gate without a timeout, or the pipeline is gone |
 | `cancelled` | Someone cancelled or denied the job, or a gate timed out. Its pull request stays open |
 
-A run that ends without a report, including one whose runner is lost, is retried up to three
-attempts in all, after 30s and then 60s. A run the agent reported as failed is not retried.
-Each run has a deadline from
+A run that ends without a report, whether its runner was lost or a step errored or the run timed
+out, is retried up to three attempts in all: 30 seconds after the first failure, 60 after the
+second. A run the agent reported as failed is not retried. Each run has a deadline from
 the pipeline's `timeout` or `server.run_timeout`. A step that prints nothing for its
 `idle_timeout` (15 minutes by default) is stopped so a hung agent frees its slot. Machinist
 records tokens and cost reported by agents, but does not enforce a spend cap. Use your model

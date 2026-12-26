@@ -107,6 +107,42 @@ func (f *fixture) queueRun(t *testing.T) runner.RunRequest {
 	return run
 }
 
+// completeUntilCap ends a ticket's job with a run that ends without a report.
+// A run with no report is retried, so the job only fails when the attempt cap
+// is reached. The store clock runs five minutes behind real time so every
+// retry backoff has already passed when the engine checks it.
+func (f *fixture) completeUntilCap(t *testing.T, ticketID string, completion protocol.Completion) {
+	t.Helper()
+	f.store.SetClock(func() time.Time { return time.Now().Add(-5 * time.Minute) })
+	for attempt := 1; attempt < 10; attempt++ {
+		if err := f.server.engine.Tick(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		response, body := f.call(t, http.MethodPost, "/api/v1/runners/poll", f.token, protocol.PollRequest{Harnesses: []string{protocol.StepsHarness}})
+		if response.StatusCode != http.StatusOK {
+			t.Fatalf("attempt %d poll = %d: %s", attempt, response.StatusCode, body)
+		}
+		var run runner.RunRequest
+		if err := json.Unmarshal(body, &run); err != nil {
+			t.Fatal(err)
+		}
+		if run.RunID == "" {
+			t.Fatalf("attempt %d: no run to complete", attempt)
+		}
+		if response, body := f.call(t, http.MethodPost, "/api/v1/runs/"+run.RunID+"/complete", f.token, completion); response.StatusCode != http.StatusNoContent {
+			t.Fatalf("attempt %d complete = %d: %s", attempt, response.StatusCode, body)
+		}
+		ticket, err := f.store.Ticket(t.Context(), ticketID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if ticket.State != tickets.StateWorking {
+			return
+		}
+	}
+	t.Fatal("the job never reached the attempt cap")
+}
+
 func TestHealthzIsOpenAndReturnsVersion(t *testing.T) {
 	f := newFixture(t)
 	response, body := f.call(t, http.MethodGet, "/healthz", "", nil)
@@ -357,8 +393,9 @@ func TestControlPlanePostsWebhookNotificationOnFailure(t *testing.T) {
 
 	run := f.queueRun(t)
 	response, body := f.call(t, http.MethodPost, "/api/v1/runs/"+run.RunID+"/complete", f.token, protocol.Completion{
-		State: tickets.RunFailed,
-		Error: "private failure details",
+		State:  tickets.RunFailed,
+		Error:  "private failure details",
+		Report: &protocol.Report{Outcome: protocol.OutcomeFailed, Summary: "the run failed"},
 	})
 	if response.StatusCode != http.StatusNoContent {
 		t.Fatalf("complete = %d: %s", response.StatusCode, body)
@@ -444,7 +481,7 @@ func TestServeDrainsInFlightWebhooksOnShutdown(t *testing.T) {
 	}
 	pollResp.Body.Close()
 
-	compBody, _ := json.Marshal(protocol.Completion{State: tickets.RunFailed, Error: "boom"})
+	compBody, _ := json.Marshal(protocol.Completion{State: tickets.RunFailed, Error: "boom", Report: &protocol.Report{Outcome: protocol.OutcomeFailed, Summary: "boom"}})
 	compReq, _ := http.NewRequest(http.MethodPost, "http://"+addr.String()+"/api/v1/runs/"+run.RunID+"/complete", bytes.NewReader(compBody))
 	compReq.Header.Set("Authorization", "Bearer "+token)
 	compReq.Header.Set("Content-Type", "application/json")
@@ -550,7 +587,7 @@ func TestServeShutdownBoundsWebhookDrainTimeout(t *testing.T) {
 	}
 	pollResp.Body.Close()
 
-	compBody, _ := json.Marshal(protocol.Completion{State: tickets.RunFailed, Error: "boom"})
+	compBody, _ := json.Marshal(protocol.Completion{State: tickets.RunFailed, Error: "boom", Report: &protocol.Report{Outcome: protocol.OutcomeFailed, Summary: "boom"}})
 	compReq, _ := http.NewRequest(http.MethodPost, "http://"+addr.String()+"/api/v1/runs/"+run.RunID+"/complete", bytes.NewReader(compBody))
 	compReq.Header.Set("Authorization", "Bearer "+token)
 	compReq.Header.Set("Content-Type", "application/json")

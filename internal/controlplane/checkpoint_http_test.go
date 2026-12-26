@@ -45,6 +45,7 @@ func TestRerunFromStepHTTP(t *testing.T) {
 		State:      tickets.RunFailed,
 		Error:      "step review: exit 1",
 		FailedStep: "review",
+		Report:     &protocol.Report{Outcome: protocol.OutcomeFailed, Summary: "Review step failed"},
 		Checkpoint: &protocol.Checkpoint{
 			FailedStep:   "review",
 			HeadSHA:      "1111111",
@@ -115,6 +116,7 @@ func TestRerunFromStepHTTP(t *testing.T) {
 		State:      tickets.RunFailed,
 		Error:      "step checkout: exit 1",
 		FailedStep: "checkout",
+		Report:     &protocol.Report{Outcome: protocol.OutcomeFailed, Summary: "Checkout failed"},
 	}); resp.StatusCode != http.StatusNoContent {
 		t.Fatalf("complete run2 status = %d: %s", resp.StatusCode, body)
 	}
@@ -192,6 +194,7 @@ func TestRerunControlFilesHTTP(t *testing.T) {
 		State:      tickets.RunFailed,
 		Error:      "step review: exit 1",
 		FailedStep: "review",
+		Report:     &protocol.Report{Outcome: protocol.OutcomeFailed, Summary: "Review step failed"},
 		Checkpoint: &protocol.Checkpoint{FailedStep: "review", HeadSHA: "1111111", ControlFiles: map[string]string{"review.json": `{"verdict":"revision_needed"}`}},
 	}); resp.StatusCode != http.StatusNoContent {
 		t.Fatalf("complete status = %d: %s", resp.StatusCode, body)
@@ -239,6 +242,7 @@ func TestRerunControlFilesHTTP(t *testing.T) {
 	// The same route without control_files seeds nothing.
 	if resp, body := f.call(t, http.MethodPost, "/api/v1/runs/"+run2.RunID+"/complete", f.token, protocol.Completion{
 		State: tickets.RunFailed, Error: "step review: exit 1", FailedStep: "review",
+		Report:     &protocol.Report{Outcome: protocol.OutcomeFailed, Summary: "Review step failed"},
 		Checkpoint: &protocol.Checkpoint{FailedStep: "review", HeadSHA: "2222222"},
 	}); resp.StatusCode != http.StatusNoContent {
 		t.Fatalf("complete run2 status = %d: %s", resp.StatusCode, body)

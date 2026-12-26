@@ -58,6 +58,7 @@ func TestEngineCheckpointAssignAndFullRerun(t *testing.T) {
 		State:      tickets.RunFailed,
 		Error:      "step review: exit 1",
 		FailedStep: "review",
+		Report:     &protocol.Report{Outcome: protocol.OutcomeFailed, Summary: "Review step failed"},
 		Checkpoint: cp,
 		Stages: []protocol.StageResult{
 			{Name: "checkout", Kind: "step", State: "succeeded"},
@@ -105,7 +106,11 @@ func TestEngineCheckpointAssignAndFullRerun(t *testing.T) {
 	}
 
 	// Fail req3 without checkpoint -> full Rerun starts from scratch without checkpoint.
-	if err := e.Complete(t.Context(), req3.RunID, protocol.Completion{State: tickets.RunFailed, Error: "boom"}); err != nil {
+	if err := e.Complete(t.Context(), req3.RunID, protocol.Completion{
+		State:  tickets.RunFailed,
+		Error:  "boom",
+		Report: &protocol.Report{Outcome: protocol.OutcomeFailed, Summary: "Boom"},
+	}); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := e.Store.Rerun(t.Context(), ticket.ID, "alice"); err != nil {

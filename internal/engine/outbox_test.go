@@ -61,7 +61,7 @@ func TestDeliverDoesNotPostToPRWhenThereIsNoIssue(t *testing.T) {
 	if len(*posts) != 0 {
 		t.Fatalf("posts = %+v, want none for non-issue job", *posts)
 	}
-	if message := lastMessage(t, e, ticket.ID); message != "The run ended without a report: exit 1" {
+	if message := lastMessage(t, e, ticket.ID); message != "Attempt 1 of 3 failed: exit 1. Retrying in 30s." {
 		t.Fatalf("message = %q", message)
 	}
 	if got, _ := e.Store.Ticket(t.Context(), ticket.ID); got.PRNumber != 42 {

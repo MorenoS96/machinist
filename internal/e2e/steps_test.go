@@ -63,10 +63,10 @@ func TestAFailedStepEndsTheRun(t *testing.T) {
 	s.waitForState(t, ticket.ID, tickets.StateFailed)
 
 	runs, err := s.store.Runs(t.Context(), ticket.ID)
-	if err != nil || len(runs) != 1 {
+	if err != nil || len(runs) != 3 {
 		t.Fatalf("runs = %+v, err = %v", runs, err)
 	}
-	run := runs[0]
+	run := runs[len(runs)-1]
 	if run.Status != tickets.RunFailed || run.Report != nil || run.Stages[2].Error == "" {
 		t.Fatalf("run = %+v", run)
 	}

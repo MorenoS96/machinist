@@ -784,23 +784,16 @@ func TestChildJobViewsDeniedGateAndFailureSummary(t *testing.T) {
 		t.Fatalf("deny gated status = %d: %s", resp.StatusCode, body)
 	}
 
-	// Fail simple child without a report so Summary falls back to LatestMessage.
-	if _, err := f.store.QueueRun(t.Context(), simpleID, protocol.StepsHarness); err != nil {
-		t.Fatal(err)
-	}
-	simpleReq, err := f.server.engine.Assign(t.Context(), "runner-1", []string{protocol.StepsHarness}, nil, false)
-	if err != nil || simpleReq == nil {
-		t.Fatalf("Assign simple = %+v, err = %v", simpleReq, err)
-	}
-	if resp, body := f.call(t, http.MethodPost, "/api/v1/runs/"+simpleReq.RunID+"/complete", f.token, protocol.Completion{
+	// Fail the simple child with runs that end without a report. Each attempt is
+	// retried, so the job fails only when the attempt cap is reached, and Summary
+	// still falls back to the latest message.
+	f.completeUntilCap(t, simpleID, protocol.Completion{
 		State: tickets.RunFailed,
 		Error: "step check: exit status 1",
 		Stages: []protocol.StageResult{
 			{Name: "check", Kind: "step", State: "failed", DurationMillis: 900, Error: "exit status 1"},
 		},
-	}); resp.StatusCode != http.StatusNoContent {
-		t.Fatalf("complete simple failed status = %d: %s", resp.StatusCode, body)
-	}
+	})
 
 	resp, body = f.call(t, http.MethodGet, "/api/v1/tickets/"+parentJob.ID, f.token, nil)
 	if resp.StatusCode != http.StatusOK {

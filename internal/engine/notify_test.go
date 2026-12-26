@@ -436,10 +436,7 @@ func TestFailingWebhookIsLoggedNotRetriedAndNeverBlocksOrFailsTicket(t *testing.
 		e := newEngine(t)
 		e.Notify = notifier
 		ticket := newPrivateTicket(t, e, "Failing webhook")
-		run := assignRun(t, e)
-		if err := e.Complete(t.Context(), run.RunID, protocol.Completion{State: tickets.RunFailed, Error: "exit 1"}); err != nil {
-			t.Fatalf("Complete failed because of webhook: %v", err)
-		}
+		runToTheCap(t, e, ticket.ID, protocol.Completion{State: tickets.RunFailed, Error: "exit 1"})
 		notifier.Wait()
 		if got := state(t, e, ticket.ID); got != tickets.StateFailed {
 			t.Fatalf("state = %s, want failed", got)
@@ -507,7 +504,7 @@ func TestFailingWebhookIsLoggedNotRetriedAndNeverBlocksOrFailsTicket(t *testing.
 
 		done := make(chan error, 1)
 		go func() {
-			done <- e.Complete(t.Context(), run.RunID, protocol.Completion{State: tickets.RunFailed, Error: "exit 1"})
+			done <- e.Complete(t.Context(), run.RunID, succeed("failed", "Check test failed"))
 		}()
 		select {
 		case err := <-done:
@@ -542,10 +539,7 @@ func TestNoWebhookConfigured(t *testing.T) {
 	}
 
 	failTicket := newPrivateTicket(t, e, "Fail without webhook")
-	run = assignRun(t, e)
-	if err := e.Complete(t.Context(), run.RunID, protocol.Completion{State: tickets.RunFailed, Error: "exit 1"}); err != nil {
-		t.Fatal(err)
-	}
+	runToTheCap(t, e, failTicket.ID, protocol.Completion{State: tickets.RunFailed, Error: "exit 1"})
 	if got := state(t, e, failTicket.ID); got != tickets.StateFailed {
 		t.Fatalf("state = %s, want failed", got)
 	}
