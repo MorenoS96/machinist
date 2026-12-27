@@ -23,10 +23,12 @@ fi
 show() { if [ -f "$1" ]; then cat "$1"; else echo "$2"; fi; }
 case "$1 $2" in
 "repo clone")
-  # gh repo clone REPO DIR -- GIT-FLAGS clones the remote the test set.
+  # gh repo clone REPO DIR [GH-FLAGS] -- GIT-FLAGS clones the remote the test set.
+  # Only the arguments after -- reach git; gh's own flags are dropped.
   target=$4
   shift 4
-  if [ "$1" = -- ]; then shift; fi
+  while [ $# -gt 0 ] && [ "$1" != "--" ]; do shift; done
+  if [ $# -gt 0 ]; then shift; fi
   exec git clone "$@" "$(cat "$dir/remote")" "$target";;
 "pr view")
   # A step names the branch, and the control plane names the number.
