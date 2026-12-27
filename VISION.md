@@ -37,10 +37,11 @@ file in your repository. It runs Codex on your VM every weekday at 9, and anyone
   in the web app.
 - **Ship no example jobs.** Machinist installs one pipeline, `default`, and no saved jobs.
   Each team writes the jobs it uses.
-- **A pipeline is a straight list of steps.** Steps run in order in one workspace, and the first
-  that fails ends the run. There are no loops, branches or parallel steps inside a pipeline; a
-  `gate` step can pause between steps for human approval, and a `trigger` step or `on_merge`
-  rule can start a downstream pipeline as a linked child job.
+- **A pipeline is an ordered list of steps.** Steps run in order in one workspace, and the first
+  that fails ends the run. There are no branches or parallel steps; a `gate` step can pause
+  between steps for human approval, a `loop` step repeats its child steps until its break
+  condition or its iteration bound, and a `trigger` step or `on_merge` rule can start a
+  downstream pipeline as a linked child job.
 - **Jobs ship themselves.** The default pipeline implements the change, opens a pull request,
   runs a read-only `merge-gate` against your merge policy, waits for CI checks, and merges
   low-risk changes automatically (opt-in pipelines add a second-agent review step). A team that
