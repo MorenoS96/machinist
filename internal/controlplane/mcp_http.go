@@ -135,6 +135,7 @@ var mcpTools = []mcpTool{
 				"model":       map[string]any{"type": "string", "description": "Optional model override."},
 				"key":         map[string]any{"type": "string", "description": "Optional idempotency key (at most 200 bytes) for a custom job. Reusing the same key returns the existing job."},
 				"depends_on":  map[string]any{"type": "string", "description": "Optional job this custom job waits for: a job ID (e.g. t_...) or the key of another run request. The job stays queued until that job is done and its pull request merged. Not supported with automation."},
+				"runs_on":     map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Optional runner labels a host must advertise to claim the job (e.g. gpu, macos). For an automation run it overrides the automation's labels; omit it or pass an empty array to keep them."},
 			},
 			"additionalProperties": false,
 		},
@@ -544,12 +545,14 @@ type mcpJobSummary struct {
 	Preset      string        `json:"preset"`
 	Harness     string        `json:"harness,omitempty"`
 	Model       string        `json:"model,omitempty"`
+	RunsOn      []string      `json:"runs_on,omitempty"`
 	Source      string        `json:"source"`
 	SourceURL   string        `json:"source_url,omitempty"`
 	State       string        `json:"state"`
 	Gate        *tickets.Gate `json:"gate,omitempty"`
 	ParentID    string        `json:"parent_id,omitempty"`
 	DependsOn   string        `json:"depends_on,omitempty"`
+	RetryAfter  *time.Time    `json:"retry_after,omitempty"`
 	CurrentStep string        `json:"current_step,omitempty"`
 	PRNumber    int           `json:"pr_number,omitempty"`
 	PRState     string        `json:"pr_state,omitempty"`
@@ -576,6 +579,7 @@ type mcpJobDetail struct {
 	Preset        string            `json:"preset"`
 	Harness       string            `json:"harness,omitempty"`
 	Model         string            `json:"model,omitempty"`
+	RunsOn        []string          `json:"runs_on,omitempty"`
 	Vars          map[string]string `json:"vars,omitempty"`
 	Source        string            `json:"source"`
 	SourceURL     string            `json:"source_url,omitempty"`
@@ -583,6 +587,7 @@ type mcpJobDetail struct {
 	Gate          *tickets.Gate     `json:"gate,omitempty"`
 	ParentID      string            `json:"parent_id,omitempty"`
 	DependsOn     string            `json:"depends_on,omitempty"`
+	RetryAfter    *time.Time        `json:"retry_after,omitempty"`
 	Children      []childJobView    `json:"children,omitempty"`
 	CurrentStep   string            `json:"current_step,omitempty"`
 	LatestAction  string            `json:"latest_action,omitempty"`
@@ -625,6 +630,7 @@ type mcpAutomation struct {
 	Preset     string            `json:"preset"`
 	Harness    string            `json:"harness,omitempty"`
 	Model      string            `json:"model,omitempty"`
+	RunsOn     []string          `json:"runs_on,omitempty"`
 	Schedule   string            `json:"schedule"`
 	Timezone   string            `json:"timezone"`
 	NextDue    *time.Time        `json:"next_due,omitempty"`
@@ -743,12 +749,14 @@ func (s *Server) mcpListJobs(ctx context.Context, raw []byte) (any, error) {
 			Preset:      ticket.Agent,
 			Harness:     ticket.Harness,
 			Model:       ticket.Model,
+			RunsOn:      effectiveRunsOnFrom(s.factoryForTicket(ticket), ticket),
 			Source:      ticket.Origin,
 			SourceURL:   ticket.SourceURL,
 			State:       state,
 			Gate:        ticket.Gate,
 			ParentID:    ticket.ParentTicketID,
 			DependsOn:   ticket.DependsOn,
+			RetryAfter:  ticket.RetryAfter,
 			CurrentStep: currentStep,
 			PRNumber:    ticket.PRNumber,
 			PRState:     ticket.PRState,
@@ -785,6 +793,7 @@ func (s *Server) mcpListAutomations(ctx context.Context, raw []byte) (any, error
 			Preset:     status.Agent,
 			Harness:    status.Harness,
 			Model:      status.Model,
+			RunsOn:     status.RunsOn,
 			Schedule:   status.Schedule,
 			Timezone:   status.Timezone,
 			NextDue:    status.NextDue,
@@ -831,6 +840,7 @@ func (s *Server) mcpRunJob(r *http.Request, auth tickets.TokenAuth, raw []byte) 
 		Model      string            `json:"model"`
 		Key        string            `json:"key"`
 		DependsOn  string            `json:"depends_on"`
+		RunsOn     []string          `json:"runs_on"`
 	}
 	if err := decodeMCPArgs(raw, &args); err != nil {
 		return nil, err
@@ -875,6 +885,11 @@ func (s *Server) mcpRunJob(r *http.Request, auth tickets.TokenAuth, raw []byte) 
 			overrides.Model = model
 			overrides.OverrideModel = true
 		}
+		// An empty or omitted runs_on inherits the automation's own labels.
+		if len(args.RunsOn) > 0 {
+			overrides.RunsOn = args.RunsOn
+			overrides.OverrideRunsOn = true
+		}
 		ticket, created, err = s.schedule.RunNow(ctx, automation, auth.Name, overrides)
 		if errors.Is(err, tickets.ErrNotFound) {
 			return nil, fmt.Errorf("automation %q not found", automation)
@@ -906,6 +921,7 @@ func (s *Server) mcpRunJob(r *http.Request, auth tickets.TokenAuth, raw []byte) 
 			Harness:    harnessName,
 			Model:      model,
 			DependsOn:  args.DependsOn,
+			RunsOn:     args.RunsOn,
 			Origin:     tickets.OriginMCP,
 		}, auth.Name)
 		if err != nil {
@@ -1098,6 +1114,7 @@ func (s *Server) mcpJobDetail(ctx context.Context, ticket tickets.Ticket) (mcpJo
 		Preset:        ticket.Agent,
 		Harness:       ticket.Harness,
 		Model:         ticket.Model,
+		RunsOn:        effectiveRunsOnFrom(s.factoryForTicket(ticket), ticket),
 		Vars:          maps.Clone(ticket.Vars),
 		Source:        ticket.Origin,
 		SourceURL:     ticket.SourceURL,
@@ -1105,6 +1122,7 @@ func (s *Server) mcpJobDetail(ctx context.Context, ticket tickets.Ticket) (mcpJo
 		Gate:          ticket.Gate,
 		ParentID:      ticket.ParentTicketID,
 		DependsOn:     ticket.DependsOn,
+		RetryAfter:    ticket.RetryAfter,
 		Children:      children,
 		PRNumber:      ticket.PRNumber,
 		PRState:       ticket.PRState,

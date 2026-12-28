@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/owainlewis/machinist/internal/factory"
 	"github.com/owainlewis/machinist/internal/protocol"
@@ -941,6 +942,210 @@ func TestMCPRunJobDependsOn(t *testing.T) {
 	})
 	if !automation.IsError || !strings.Contains(automation.Content[0].Text, "depends_on cannot be used with an automation run") {
 		t.Fatalf("automation with depends_on = %+v", automation)
+	}
+}
+
+func TestMCPRunJobRunsOnRoutesJobsAndReportsLabels(t *testing.T) {
+	f := newFixture(t)
+	f.connect(t)
+	runToken := f.newScopedToken(t, "grokbot", tickets.ScopeRun)
+	readToken := f.newScopedToken(t, "mcp-observer", tickets.ScopeRead)
+
+	// run_job accepts runs_on and normalises it like the run API: trimmed,
+	// lowercased and deduplicated.
+	started := decodeMCPToolJSON[mcpRunJobResult](t, f.mcpTool(t, runToken, "run_job", map[string]any{
+		"repo":    "owner/repo",
+		"prompt":  "Train the model",
+		"runs_on": []string{" GPU ", "linux", "gpu"},
+	}))
+	if !started.Created || strings.Join(started.RunsOn, ",") != "gpu,linux" {
+		t.Fatalf("run_job runs_on = %v, want [gpu linux]", started.RunsOn)
+	}
+
+	detail := decodeMCPToolJSON[mcpJobDetail](t, f.mcpTool(t, readToken, "get_job", map[string]any{"id": started.ID}))
+	if strings.Join(detail.RunsOn, ",") != "gpu,linux" {
+		t.Fatalf("get_job runs_on = %v, want [gpu linux]", detail.RunsOn)
+	}
+
+	listed := decodeMCPToolJSON[struct {
+		Jobs []mcpJobSummary `json:"jobs"`
+	}](t, f.mcpTool(t, readToken, "list_jobs", map[string]any{}))
+	seen := false
+	for _, job := range listed.Jobs {
+		if job.ID != started.ID {
+			continue
+		}
+		seen = true
+		if strings.Join(job.RunsOn, ",") != "gpu,linux" {
+			t.Fatalf("list_jobs runs_on = %v, want [gpu linux]", job.RunsOn)
+		}
+	}
+	if !seen {
+		t.Fatalf("list_jobs = %+v, missing %s", listed, started.ID)
+	}
+
+	// An invalid label is a tool error carrying the run API's message.
+	bad := f.mcpTool(t, runToken, "run_job", map[string]any{
+		"repo":    "owner/repo",
+		"prompt":  "Bad label",
+		"runs_on": []string{"GP U"},
+	})
+	if !bad.IsError || !strings.Contains(bad.Content[0].Text, `runs_on: invalid label "GP U"`) {
+		t.Fatalf("invalid runs_on = %+v", bad)
+	}
+
+	// A custom job with no runs_on reports the pipeline's labels, and an empty
+	// runs_on does not clear them.
+	loaded := &factory.Factory{Presets: map[string]factory.Preset{
+		"default": {Name: "default", Steps: []runner.Step{{Name: "work", Run: "true"}}},
+		"metal":   {Name: "metal", RunsOn: []string{"arm64", "macos"}, Steps: []runner.Step{{Name: "work", Run: "true"}}},
+	}}
+	f.server.factory = loaded
+	f.server.engine.Factory = loaded
+	f.server.intake.Presets = loaded.Preset
+
+	fromPipeline := decodeMCPToolJSON[mcpRunJobResult](t, f.mcpTool(t, runToken, "run_job", map[string]any{
+		"repo":     "owner/repo",
+		"prompt":   "Build on Metal",
+		"pipeline": "metal",
+	}))
+	if strings.Join(fromPipeline.RunsOn, ",") != "arm64,macos" {
+		t.Fatalf("pipeline runs_on = %v, want the metal pipeline's [arm64 macos]", fromPipeline.RunsOn)
+	}
+	empty := decodeMCPToolJSON[mcpRunJobResult](t, f.mcpTool(t, runToken, "run_job", map[string]any{
+		"repo":     "owner/repo",
+		"prompt":   "Build on Metal again",
+		"pipeline": "metal",
+		"runs_on":  []string{},
+	}))
+	if strings.Join(empty.RunsOn, ",") != "arm64,macos" {
+		t.Fatalf("empty runs_on = %v, want the pipeline's [arm64 macos]", empty.RunsOn)
+	}
+	plain := decodeMCPToolJSON[mcpRunJobResult](t, f.mcpTool(t, runToken, "run_job", map[string]any{
+		"repo":    "owner/repo",
+		"prompt":  "No labels",
+		"key":     "mcp-no-labels",
+		"runs_on": []string{},
+	}))
+	if len(plain.RunsOn) != 0 {
+		t.Fatalf("custom job with an empty runs_on = %v, want no labels", plain.RunsOn)
+	}
+
+	// Automations: list_automations reports the automation's labels, a run
+	// inherits them, an override replaces them, and an empty list keeps them.
+	cron, err := triggers.ParseCron("0 9 * * *", "UTC")
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.server.schedule.Automations = []factory.Automation{
+		{Name: "nightly-gpu", Repo: "owner/repo", Preset: "default", Prompt: "Update dependencies", Cron: cron, RunsOn: []string{"gpu", "vpc"}},
+		{Name: "nightly-scan", Repo: "owner/repo", Preset: "default", Prompt: "Scan the repo", Cron: cron},
+		{Name: "nightly-macos", Repo: "owner/repo", Preset: "default", Prompt: "Run on Metal", Cron: cron, RunsOn: []string{"macos"}},
+	}
+
+	automations := decodeMCPToolJSON[struct {
+		Automations []mcpAutomation `json:"automations"`
+	}](t, f.mcpTool(t, readToken, "list_automations", nil))
+	if len(automations.Automations) != 3 {
+		t.Fatalf("list_automations = %+v", automations)
+	}
+	labels := map[string]string{}
+	for _, item := range automations.Automations {
+		labels[item.Name] = strings.Join(item.RunsOn, ",")
+	}
+	if labels["nightly-gpu"] != "gpu,vpc" || labels["nightly-scan"] != "" || labels["nightly-macos"] != "macos" {
+		t.Fatalf("list_automations runs_on = %+v", labels)
+	}
+
+	inherited := decodeMCPToolJSON[mcpRunJobResult](t, f.mcpTool(t, runToken, "run_job", map[string]any{"automation": "nightly-gpu"}))
+	if !inherited.Created || strings.Join(inherited.RunsOn, ",") != "gpu,vpc" {
+		t.Fatalf("automation run without runs_on = %v, want the automation's [gpu vpc]", inherited.RunsOn)
+	}
+
+	blank := decodeMCPToolJSON[mcpRunJobResult](t, f.mcpTool(t, runToken, "run_job", map[string]any{
+		"automation": "nightly-macos",
+		"runs_on":    []string{},
+	}))
+	if !blank.Created || strings.Join(blank.RunsOn, ",") != "macos" {
+		t.Fatalf("automation run with empty runs_on = %v, want the automation's [macos]", blank.RunsOn)
+	}
+
+	overridden := decodeMCPToolJSON[mcpRunJobResult](t, f.mcpTool(t, runToken, "run_job", map[string]any{
+		"automation": "nightly-scan",
+		"runs_on":    []string{"MacOS", "gpu", "gpu"},
+	}))
+	if !overridden.Created || strings.Join(overridden.RunsOn, ",") != "gpu,macos" {
+		t.Fatalf("automation run with runs_on override = %v, want [macos gpu]", overridden.RunsOn)
+	}
+	// The override is per run: the automation itself keeps its own labels.
+	after := decodeMCPToolJSON[struct {
+		Automations []mcpAutomation `json:"automations"`
+	}](t, f.mcpTool(t, readToken, "list_automations", nil))
+	for _, item := range after.Automations {
+		if item.Name == "nightly-scan" && len(item.RunsOn) != 0 {
+			t.Fatalf("list_automations after an override = %v, want nightly-scan unchanged", item.RunsOn)
+		}
+	}
+
+	// An invalid label on an automation run is a tool error too.
+	badAuto := f.mcpTool(t, runToken, "run_job", map[string]any{
+		"automation": "nightly-scan",
+		"runs_on":    []string{"bad label"},
+	})
+	if !badAuto.IsError || !strings.Contains(badAuto.Content[0].Text, `invalid label "bad label"`) {
+		t.Fatalf("automation with bad runs_on = %+v", badAuto)
+	}
+}
+
+func TestMCPRetryAfterIsReportedWhileARetryIsPending(t *testing.T) {
+	f := newFixture(t)
+	f.connect(t)
+	runToken := f.newScopedToken(t, "grokbot", tickets.ScopeRun)
+	readToken := f.newScopedToken(t, "mcp-observer", tickets.ScopeRead)
+
+	job := decodeMCPToolJSON[mcpRunJobResult](t, f.mcpTool(t, runToken, "run_job", map[string]any{
+		"repo":   "owner/repo",
+		"prompt": "Fix the retry loop",
+	}))
+	if job.RetryAfter != nil {
+		t.Fatalf("run_job retry_after = %v on a job with no pending retry, want none", job.RetryAfter)
+	}
+
+	// A working transition carrying RetryAfter is how the engine schedules an
+	// automatic retry; get_job and list_jobs must show the deadline.
+	retryAt := time.Now().Add(45 * time.Second).UTC()
+	if _, applied, err := f.store.Apply(t.Context(), job.ID, tickets.StateWorking, tickets.Transition{State: tickets.StateWorking, RetryAfter: &retryAt}); err != nil || !applied {
+		t.Fatalf("apply retry transition = %v, applied = %v", err, applied)
+	}
+
+	detail := decodeMCPToolJSON[mcpJobDetail](t, f.mcpTool(t, readToken, "get_job", map[string]any{"id": job.ID}))
+	if detail.RetryAfter == nil || !detail.RetryAfter.Equal(retryAt) {
+		t.Fatalf("get_job retry_after = %v, want %v", detail.RetryAfter, retryAt)
+	}
+	listed := decodeMCPToolJSON[struct {
+		Jobs []mcpJobSummary `json:"jobs"`
+	}](t, f.mcpTool(t, readToken, "list_jobs", map[string]any{"repo": "owner/repo"}))
+	seen := false
+	for _, item := range listed.Jobs {
+		if item.ID != job.ID {
+			continue
+		}
+		seen = true
+		if item.RetryAfter == nil || !item.RetryAfter.Equal(retryAt) {
+			t.Fatalf("list_jobs retry_after = %v, want %v", item.RetryAfter, retryAt)
+		}
+	}
+	if !seen {
+		t.Fatalf("list_jobs = %+v, missing %s", listed, job.ID)
+	}
+
+	// Any transition that stops the job working drops the pending retry.
+	if _, applied, err := f.store.Apply(t.Context(), job.ID, tickets.StateWorking, tickets.Transition{State: tickets.StateDone}); err != nil || !applied {
+		t.Fatalf("finish job = %v, applied = %v", err, applied)
+	}
+	finished := decodeMCPToolJSON[mcpJobDetail](t, f.mcpTool(t, readToken, "get_job", map[string]any{"id": job.ID}))
+	if finished.RetryAfter != nil {
+		t.Fatalf("get_job retry_after = %v after the job finished, want none", finished.RetryAfter)
 	}
 }
 
