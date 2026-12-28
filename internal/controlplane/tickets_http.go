@@ -177,6 +177,18 @@ func (s *Server) getTicket(w http.ResponseWriter, r *http.Request, _ string) {
 	if runsOn := effectiveRunsOnFrom(loaded, ticket); len(runsOn) > 0 {
 		detail["runs_on"] = runsOn
 	}
+	if ticket.DependsOn != "" {
+		// landed is the engine's own answer, the one Assign uses, so the API can
+		// never disagree with the job that stays queued. A job can wait for both
+		// its dependency and a runner, so this sits beside waiting_for.
+		dependency := map[string]any{"id": ticket.DependsOn, "landed": s.engine.DependencyLanded(r.Context(), ticket)}
+		if dep, err := s.store.Ticket(r.Context(), ticket.DependsOn); err == nil {
+			dependency["title"] = dep.Title
+			dependency["state"] = dep.State
+			dependency["pr_state"] = dep.PRState
+		}
+		detail["dependency"] = dependency
+	}
 	if len(runs) > 0 && runs[len(runs)-1].Status == tickets.RunQueued {
 		runners, _, err := s.store.Fleet(r.Context())
 		if err != nil {
