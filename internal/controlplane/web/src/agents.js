@@ -28,6 +28,16 @@ export function waitingForRunner(harnesses = [], labels = []) {
   return parts.length ? `Waiting for a runner with ${parts.join(" and ")}` : "Waiting for a runner";
 }
 
+// waitingForJob says what a queued job waits for in its dependency: nothing once
+// that dependency has landed, otherwise the job that has to merge, or finish first.
+export function waitingForJob(dependency = null) {
+  if (!dependency || dependency.landed) return "";
+  const label = dependency.title || dependency.id;
+  return dependency.pr_state && dependency.pr_state !== "merged"
+    ? `Waiting for ${label} to merge`
+    : `Waiting for ${label} to finish`;
+}
+
 // agentSummary says what runs an agent: its model, or the harness's default
 // model when the agent names none.
 export function agentSummary(agent) {

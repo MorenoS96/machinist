@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { agentSummary, agentTitle, harnessLabel, harnessList, labelList, pipelineAgents, waitingForRunner } from "./agents.js";
+import { agentSummary, agentTitle, harnessLabel, harnessList, labelList, pipelineAgents, waitingForJob, waitingForRunner } from "./agents.js";
 
 test("an agent is summed up by its model, or its harness's default", () => {
   assert.equal(agentSummary({ name: "review", harness: "agy", model: "gemini-4-neon-high" }), "gemini-4-neon-high");
@@ -28,4 +28,11 @@ test("a queued job says which harnesses and labels it waits for", () => {
   assert.equal(waitingForRunner(["codex"]), "Waiting for a runner with Codex");
   assert.equal(waitingForRunner([], ["macos"]), "Waiting for a runner with label macos");
   assert.equal(waitingForRunner(["codex"], ["arm64", "macos"]), "Waiting for a runner with Codex and labels arm64 and macos");
+});
+
+test("a job blocked by a dependency says which job it waits for, and for what", () => {
+  assert.equal(waitingForJob(), "", "a job with no dependency waits for nothing");
+  assert.equal(waitingForJob({ id: "t_dep", landed: true, title: "Deploy the release", pr_state: "merged" }), "", "a landed dependency is no wait");
+  assert.equal(waitingForJob({ id: "t_dep", landed: false, title: "Deploy the release", state: "pr_ready", pr_state: "open" }), "Waiting for Deploy the release to merge");
+  assert.equal(waitingForJob({ id: "t_dep", landed: false, state: "working" }), "Waiting for t_dep to finish", "a dependency with no pull request yet has to finish first");
 });

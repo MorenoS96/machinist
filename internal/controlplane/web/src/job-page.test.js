@@ -902,6 +902,27 @@ test("JobView renders parent job link and inline chained pipeline cards below th
   assert.doesNotMatch(childHTML, /chained-pipelines/);
 });
 
+test("a job queued behind a dependency names the dependency instead of a runner, and links to it", { timeout: 30000 }, async context => {
+  const server = await createServer({ server: { middlewareMode: true, hmr: false }, appType: "custom", logLevel: "silent" });
+  context.after(() => server.close());
+  const { JobView } = await server.ssrLoadModule("/src/job-page.jsx");
+  const page = detail => renderToStaticMarkup(React.createElement(JobView, { detail }));
+  const queued = { ticket: { ...ticket, state: "working" }, runs: [{ id: "run_1", ticket_id: "t_1", status: "queued" }] };
+
+  const blocked = page({ ...queued, dependency: { id: "t_dep", landed: false, title: "Deploy the release", state: "pr_ready", pr_state: "open" } });
+  assert.match(blocked, /Waiting for Deploy the release to merge/, blocked);
+  assert.doesNotMatch(blocked, /Waiting for a runner/, "the dependency wait replaces the runner wait");
+  assert.match(blocked, /<dt>Depends on<\/dt><dd><a class="job-dependency-link" href="#\/jobs\/t_dep">Deploy the release<\/a><\/dd>/);
+
+  const noPullRequest = page({ ...queued, dependency: { id: "t_dep", landed: false, state: "working" } });
+  assert.match(noPullRequest, /Waiting for t_dep to finish/, "a dependency with no title and no pull request has to finish");
+  assert.match(noPullRequest, /<dt>Depends on<\/dt><dd><a class="job-dependency-link" href="#\/jobs\/t_dep">t_dep<\/a><\/dd>/);
+
+  const landed = page({ ...queued, waiting_for: ["codex"], dependency: { id: "t_dep", landed: true, title: "Deploy the release", state: "done", pr_state: "merged" } });
+  assert.match(landed, /Waiting for a runner with Codex/, "a landed dependency leaves the runner wait in place");
+  assert.doesNotMatch(landed, /Waiting for Deploy the release/);
+});
+
 test("gate-resumed runs render as one unified pipeline with pre-gate logs, resolved gate, and collapsed restore", { timeout: 30000 }, async context => {
   const dom = new JSDOM('<div id="root"></div>', { url: "http://localhost/#/jobs/t_1" });
   const previous = new Map();
