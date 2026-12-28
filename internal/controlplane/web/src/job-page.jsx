@@ -3,7 +3,7 @@ import { ArrowLeft, ArrowUpRight, Ban, Check, ChevronRight, CircleAlert, CircleD
 import { copyText } from "@/lib/clipboard";
 import { api, SignedOutError } from "./api.js";
 import { AgentBadges } from "./agent-badge.jsx";
-import { harnessList, labelList, waitingForRunner } from "./agents.js";
+import { harnessList, labelList, waitingForJob, waitingForRunner } from "./agents.js";
 import { State, relativeTime, useNow } from "./display.jsx";
 import { failureReason, formatDuration, isFinished, jobState, linkParts, mergeGate, noPullRequest, prLink, prState, sourceLink, sourceLinkText, stateLabels } from "./jobs.js";
 import { RiskBadge } from "./risk-badge.jsx";
@@ -336,7 +336,7 @@ function markHeldMerge(list, held) {
   return list.map(step => step.name === "merge" && step.state === "succeeded" ? { ...step, state: "held" } : step);
 }
 
-function Run({ runs, number, presetSteps, waitingFor, waitingForLabels = [], held = false, ticket = null, entries = [], isLatest = false, nextExecutionStartedAt = "", onSignedOut }) {
+function Run({ runs, number, presetSteps, waitingFor, waitingForLabels = [], dependency = null, held = false, ticket = null, entries = [], isLatest = false, nextExecutionStartedAt = "", onSignedOut }) {
   const { eventsByRun, error, loaded } = useRunsEvents(runs, onSignedOut);
   const stitched = stitchExecution(runs, eventsByRun, { ticket, entries, isLatest, nextExecutionStartedAt });
   const list = markHeldMerge(stitched.list, held);
@@ -350,7 +350,7 @@ function Run({ runs, number, presetSteps, waitingFor, waitingForLabels = [], hel
   const duration = executionDuration(runs, now);
   const patchRun = [...runs].reverse().find(run => run.patch);
   const statusText = stitched.status === "queued"
-    ? waitingForRunner(waitingFor, waitingForLabels)
+    ? waitingForJob(dependency) || waitingForRunner(waitingFor, waitingForLabels)
     : stitched.status === "denied"
       ? "denied"
       : stitched.status === "timed_out"
@@ -762,7 +762,7 @@ function CopyJobID({ jobID }) {
 export function JobView({ detail, role = "admin", error = "", onRetry, retrying = false, onChange, onSignedOut }) {
   const canRun = role !== "viewer";
   const isAdmin = role === "admin";
-  const { ticket, entries = [], runs = [], figures = null, steps: presetSteps = [], waiting_for: waitingFor = [], waiting_for_labels: waitingForLabels = [], runs_on: detailRunsOn = [], parent_id: detailParentID = "", children = [] } = detail;
+  const { ticket, entries = [], runs = [], figures = null, steps: presetSteps = [], waiting_for: waitingFor = [], waiting_for_labels: waitingForLabels = [], runs_on: detailRunsOn = [], parent_id: detailParentID = "", dependency = null, children = [] } = detail;
   const parentID = ticket.parent_ticket_id || detailParentID || "";
   const runsOn = detailRunsOn.length ? detailRunsOn : (ticket.runs_on || []);
   const jobInputs = Object.entries(ticket.vars || {})
@@ -817,6 +817,7 @@ export function JobView({ detail, role = "admin", error = "", onRetry, retrying 
     <dl className="job-facts">
       <div><dt>Source</dt><dd className="job-source"><Source source={ticket.source} />{original && <a href={original} target="_blank" rel="noreferrer">{sourceLinkText(original)}<ArrowUpRight className="size-3.5" aria-hidden="true" /></a>}</dd></div>
       {parentID && <div><dt>Parent job</dt><dd><a className="job-parent-link" href={jobHref(parentID)}>{parentID}</a></dd></div>}
+      {dependency && <div><dt>Depends on</dt><dd><a className="job-dependency-link" href={jobHref(dependency.id)}>{dependency.title || dependency.id}</a></dd></div>}
       <div><dt>Repository</dt><dd>{ticket.repo}</dd></div>
       {ticket.base_branch && <div><dt>Base branch</dt><dd><code>{ticket.base_branch}</code></dd></div>}
       <div><dt>Pipeline</dt><dd>{ticket.pipeline || ticket.preset || ticket.agent}</dd></div>
@@ -845,6 +846,7 @@ export function JobView({ detail, role = "admin", error = "", onRetry, retrying 
           presetSteps={index === 0 ? presetSteps : null}
           waitingFor={index === 0 ? waitingFor : []}
           waitingForLabels={index === 0 ? waitingForLabels : []}
+          dependency={index === 0 ? dependency : null}
           held={index === 0 && state === "needs_you"}
           ticket={ticket}
           entries={entries}
