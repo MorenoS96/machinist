@@ -12,10 +12,15 @@ func newDepTicket(t *testing.T, e *Engine, dependsOn string) tickets.Ticket {
 	t.Helper()
 	ticket, _, err := e.Store.CreateTicket(t.Context(), tickets.NewTicket{
 		Source: "api", Repo: "owner/repo", Title: "Title", Body: "THE REQUEST",
-		Agent: "default", CreatedBy: "alice", SourceKey: "key:" + t.Name() + ":child", DependsOn: dependsOn,
+		Agent: "default", CreatedBy: "alice", SourceKey: "key:" + t.Name() + ":child:" + dependsOn, DependsOn: dependsOn,
 	})
 	if err != nil {
 		t.Fatal(err)
+	}
+	// CreateTicket is idempotent on the source key: a colliding key would hand
+	// back a different ticket and the assertions below would pass vacuously.
+	if ticket.DependsOn != dependsOn {
+		t.Fatalf("child %s depends_on = %q, want %q", ticket.ID, ticket.DependsOn, dependsOn)
 	}
 	return ticket
 }
