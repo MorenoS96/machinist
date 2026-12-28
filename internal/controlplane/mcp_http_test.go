@@ -855,6 +855,95 @@ func TestMCPRunJobAcceptsHarnessAndModel(t *testing.T) {
 	}
 }
 
+func TestMCPRunJobDependsOn(t *testing.T) {
+	f := newFixture(t)
+	f.connect(t)
+	cron, err := triggers.ParseCron("0 9 * * *", "UTC")
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.server.schedule.Automations = []factory.Automation{
+		{Name: "nightly-review", Repo: "owner/repo", Preset: "default", Prompt: "Review open PRs", Cron: cron},
+	}
+	runToken := f.newScopedToken(t, "grokbot", tickets.ScopeRun)
+
+	dependency := decodeMCPToolJSON[mcpRunJobResult](t, f.mcpTool(t, runToken, "run_job", map[string]any{
+		"repo":   "owner/repo",
+		"prompt": "Fix the flaky test",
+		"key":    "dep-key",
+	}))
+
+	// depends_on accepts the key of another run request.
+	byKey := decodeMCPToolJSON[mcpRunJobResult](t, f.mcpTool(t, runToken, "run_job", map[string]any{
+		"repo":       "owner/repo",
+		"prompt":     "Add coverage for the fix",
+		"key":        "child-by-key",
+		"depends_on": "dep-key",
+	}))
+	if !byKey.Created || byKey.DependsOn != dependency.ID || byKey.State != JobQueued {
+		t.Fatalf("byKey = %+v, want depends_on %s and queued", byKey, dependency.ID)
+	}
+
+	// depends_on also accepts a job ID.
+	byID := decodeMCPToolJSON[mcpRunJobResult](t, f.mcpTool(t, runToken, "run_job", map[string]any{
+		"repo":       "owner/repo",
+		"prompt":     "Follow up on the fix",
+		"depends_on": dependency.ID,
+	}))
+	if !byID.Created || byID.DependsOn != dependency.ID {
+		t.Fatalf("byID = %+v, want depends_on %s", byID, dependency.ID)
+	}
+
+	// get_job and list_jobs report the dependency.
+	got := decodeMCPToolJSON[mcpJobDetail](t, f.mcpTool(t, runToken, "get_job", map[string]any{"id": byKey.ID}))
+	if got.DependsOn != dependency.ID {
+		t.Fatalf("get_job depends_on = %q, want %s", got.DependsOn, dependency.ID)
+	}
+	listed := decodeMCPToolJSON[struct {
+		Jobs []mcpJobSummary `json:"jobs"`
+	}](t, f.mcpTool(t, runToken, "list_jobs", map[string]any{}))
+	seen := false
+	for _, job := range listed.Jobs {
+		if job.ID == byKey.ID {
+			seen = true
+			if job.DependsOn != dependency.ID {
+				t.Fatalf("list_jobs depends_on = %q, want %s", job.DependsOn, dependency.ID)
+			}
+		}
+	}
+	if !seen {
+		t.Fatalf("list_jobs = %+v, missing %s", listed, byKey.ID)
+	}
+
+	// Unknown and self references return the same errors as the run API.
+	unknown := f.mcpTool(t, runToken, "run_job", map[string]any{
+		"repo":       "owner/repo",
+		"prompt":     "Bad dependency",
+		"depends_on": "t_does-not-exist",
+	})
+	if !unknown.IsError || !strings.Contains(unknown.Content[0].Text, `depends_on "t_does-not-exist" does not name a job`) {
+		t.Fatalf("unknown dependency = %+v", unknown)
+	}
+	self := f.mcpTool(t, runToken, "run_job", map[string]any{
+		"repo":       "owner/repo",
+		"prompt":     "Depend on myself",
+		"key":        "self-key",
+		"depends_on": "self-key",
+	})
+	if !self.IsError || !strings.Contains(self.Content[0].Text, "a job cannot depend on itself") {
+		t.Fatalf("self dependency = %+v", self)
+	}
+
+	// Automations have no dependency field, so depends_on is an error, not silently ignored.
+	automation := f.mcpTool(t, runToken, "run_job", map[string]any{
+		"automation": "nightly-review",
+		"depends_on": dependency.ID,
+	})
+	if !automation.IsError || !strings.Contains(automation.Content[0].Text, "depends_on cannot be used with an automation run") {
+		t.Fatalf("automation with depends_on = %+v", automation)
+	}
+}
+
 func TestMCPGateListGetApproveDenyAndScope(t *testing.T) {
 	f := newFixture(t)
 	var auditBuf bytes.Buffer
