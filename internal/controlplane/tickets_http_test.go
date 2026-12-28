@@ -939,6 +939,106 @@ func TestTicketAPIShippingJSONSerialization(t *testing.T) {
 	}
 }
 
+// A job that waits for another job says so in its detail: the dependency key
+// names the job it waits for and whether that job has landed, next to the
+// waiting_for keys that describe the runners it is also waiting on.
+func TestJobDetailExplainsItsDependency(t *testing.T) {
+	f := newFixture(t)
+	dep := f.run(t, "dep-job")
+
+	request := runRequest("child-of-dep")
+	request.DependsOn = dep.ID
+	request.RunsOn = []string{"gpu"}
+	response, body := f.call(t, http.MethodPost, "/machinist/run", f.token, request)
+	if response.StatusCode != http.StatusCreated {
+		t.Fatalf("child = %d: %s", response.StatusCode, body)
+	}
+	child := decodeJob(t, body)
+
+	// An online runner that lacks the job's label keeps waiting_for_labels
+	// present, so the dependency wait and the runner wait show up at once.
+	if err := f.store.RecordRunner(t.Context(), "laptop", "local", []string{"claude"}, []string{"cpu"}, 1, true); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.server.engine.Tick(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+
+	type dependencyView struct {
+		ID      string `json:"id"`
+		Landed  bool   `json:"landed"`
+		Title   string `json:"title"`
+		State   string `json:"state"`
+		PRState string `json:"pr_state"`
+	}
+	var detail struct {
+		Ticket           tickets.Ticket `json:"ticket"`
+		Dependency       dependencyView `json:"dependency"`
+		WaitingForLabels []string       `json:"waiting_for_labels"`
+	}
+	path := "/api/v1/tickets/" + child.ID
+	if response, body = f.call(t, http.MethodGet, path, f.token, nil); response.StatusCode != http.StatusOK || json.Unmarshal(body, &detail) != nil {
+		t.Fatalf("GET %s = %d: %s", path, response.StatusCode, body)
+	}
+	if detail.Ticket.ID != child.ID {
+		t.Fatalf("detail ticket = %+v", detail.Ticket)
+	}
+	if detail.Dependency.ID != dep.ID || detail.Dependency.Landed {
+		t.Fatalf("dependency = %+v while the dependency is still queued", detail.Dependency)
+	}
+	if detail.Dependency.Title != dep.Title || detail.Dependency.State != tickets.StateWorking || detail.Dependency.PRState != "" {
+		t.Fatalf("dependency view = %+v", detail.Dependency)
+	}
+	// The keys that were there before are still there: a job can wait for its
+	// dependency and for a runner at the same time.
+	if len(detail.WaitingForLabels) != 1 || detail.WaitingForLabels[0] != "gpu" {
+		t.Fatalf("waiting_for_labels = %v", detail.WaitingForLabels)
+	}
+	for _, key := range []string{`"ticket"`, `"entries"`, `"runs"`, `"figures"`, `"steps"`, `"waiting_for_labels"`} {
+		if !strings.Contains(string(body), key) {
+			t.Fatalf("GET %s lost %s: %s", path, key, body)
+		}
+	}
+
+	// Run the dependency to a merged pull request.
+	dependency, err := f.store.Ticket(t.Context(), dep.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.github.SetBranchPR(dependency.Branch(), 7, "OPEN", false)
+	response, body = f.call(t, http.MethodPost, "/api/v1/runners/poll", f.token, protocol.PollRequest{Harnesses: []string{protocol.StepsHarness}})
+	var run runner.RunRequest
+	if response.StatusCode != http.StatusOK || json.Unmarshal(body, &run) != nil {
+		t.Fatalf("poll = %d: %s", response.StatusCode, body)
+	}
+	completion := protocol.Completion{State: tickets.RunSucceeded, Report: &protocol.Report{Outcome: "pr_ready", Summary: "Opened PR #7."}}
+	if response, body = f.call(t, http.MethodPost, "/api/v1/runs/"+run.RunID+"/complete", f.token, completion); response.StatusCode != http.StatusNoContent {
+		t.Fatalf("complete = %d: %s", response.StatusCode, body)
+	}
+	if response, body = f.call(t, http.MethodGet, path, f.token, nil); response.StatusCode != http.StatusOK || json.Unmarshal(body, &detail) != nil {
+		t.Fatalf("GET %s = %d: %s", path, response.StatusCode, body)
+	}
+	if detail.Dependency.State != tickets.StatePRReady || detail.Dependency.PRState != tickets.PROpen || detail.Dependency.Landed {
+		t.Fatalf("dependency = %+v while its pull request is open", detail.Dependency)
+	}
+
+	f.github.SetBranchPR(dependency.Branch(), 7, "MERGED", false)
+	if err := f.server.engine.CheckPRs(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if response, body = f.call(t, http.MethodGet, path, f.token, nil); response.StatusCode != http.StatusOK || json.Unmarshal(body, &detail) != nil {
+		t.Fatalf("GET %s = %d: %s", path, response.StatusCode, body)
+	}
+	if detail.Dependency.State != tickets.StateDone || detail.Dependency.PRState != tickets.PRMerged || !detail.Dependency.Landed {
+		t.Fatalf("dependency = %+v after the pull request merged", detail.Dependency)
+	}
+
+	// A job with no dependency has no dependency key.
+	if response, body = f.call(t, http.MethodGet, "/api/v1/tickets/"+dep.ID, f.token, nil); response.StatusCode != http.StatusOK || strings.Contains(string(body), `"dependency"`) {
+		t.Fatalf("GET dependency job = %d: %s", response.StatusCode, body)
+	}
+}
+
 func TestPresetsRouteIncludesDeclaredInputs(t *testing.T) {
 	f := newFixture(t)
 	staging := "staging"
