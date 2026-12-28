@@ -134,6 +134,7 @@ var mcpTools = []mcpTool{
 				"harness":     map[string]any{"type": "string", "description": "Optional agent harness override (agy, claude, codex, or pi)."},
 				"model":       map[string]any{"type": "string", "description": "Optional model override."},
 				"key":         map[string]any{"type": "string", "description": "Optional idempotency key (at most 200 bytes) for a custom job. Reusing the same key returns the existing job."},
+				"depends_on":  map[string]any{"type": "string", "description": "Optional job this custom job waits for: a job ID (e.g. t_...) or the key of another run request. The job stays queued until that job is done and its pull request merged. Not supported with automation."},
 			},
 			"additionalProperties": false,
 		},
@@ -548,6 +549,7 @@ type mcpJobSummary struct {
 	State       string        `json:"state"`
 	Gate        *tickets.Gate `json:"gate,omitempty"`
 	ParentID    string        `json:"parent_id,omitempty"`
+	DependsOn   string        `json:"depends_on,omitempty"`
 	CurrentStep string        `json:"current_step,omitempty"`
 	PRNumber    int           `json:"pr_number,omitempty"`
 	PRState     string        `json:"pr_state,omitempty"`
@@ -580,6 +582,7 @@ type mcpJobDetail struct {
 	State         string            `json:"state"`
 	Gate          *tickets.Gate     `json:"gate,omitempty"`
 	ParentID      string            `json:"parent_id,omitempty"`
+	DependsOn     string            `json:"depends_on,omitempty"`
 	Children      []childJobView    `json:"children,omitempty"`
 	CurrentStep   string            `json:"current_step,omitempty"`
 	LatestAction  string            `json:"latest_action,omitempty"`
@@ -745,6 +748,7 @@ func (s *Server) mcpListJobs(ctx context.Context, raw []byte) (any, error) {
 			State:       state,
 			Gate:        ticket.Gate,
 			ParentID:    ticket.ParentTicketID,
+			DependsOn:   ticket.DependsOn,
 			CurrentStep: currentStep,
 			PRNumber:    ticket.PRNumber,
 			PRState:     ticket.PRState,
@@ -826,6 +830,7 @@ func (s *Server) mcpRunJob(r *http.Request, auth tickets.TokenAuth, raw []byte) 
 		Harness    string            `json:"harness"`
 		Model      string            `json:"model"`
 		Key        string            `json:"key"`
+		DependsOn  string            `json:"depends_on"`
 	}
 	if err := decodeMCPArgs(raw, &args); err != nil {
 		return nil, err
@@ -848,6 +853,9 @@ func (s *Server) mcpRunJob(r *http.Request, auth tickets.TokenAuth, raw []byte) 
 	var ticket tickets.Ticket
 	var created bool
 	if automation != "" {
+		if args.DependsOn != "" {
+			return nil, errors.New("depends_on cannot be used with an automation run")
+		}
 		if repo != "" || prompt != "" || pipeline != "" || key != "" || len(args.Vars) > 0 {
 			return nil, errors.New("specify either automation, or repo and prompt, not both")
 		}
@@ -897,6 +905,7 @@ func (s *Server) mcpRunJob(r *http.Request, auth tickets.TokenAuth, raw []byte) 
 			Prompt:     prompt,
 			Harness:    harnessName,
 			Model:      model,
+			DependsOn:  args.DependsOn,
 			Origin:     tickets.OriginMCP,
 		}, auth.Name)
 		if err != nil {
@@ -1095,6 +1104,7 @@ func (s *Server) mcpJobDetail(ctx context.Context, ticket tickets.Ticket) (mcpJo
 		State:         state,
 		Gate:          ticket.Gate,
 		ParentID:      ticket.ParentTicketID,
+		DependsOn:     ticket.DependsOn,
 		Children:      children,
 		PRNumber:      ticket.PRNumber,
 		PRState:       ticket.PRState,
