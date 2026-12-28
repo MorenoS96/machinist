@@ -44,9 +44,12 @@ type job struct {
 	Gate     *tickets.Gate `json:"gate,omitempty"`
 	ParentID string        `json:"parent_id,omitempty"`
 	// DependsOn is the job this one waits for before a runner may claim it.
-	DependsOn string         `json:"depends_on,omitempty"`
-	Children  []childJobView `json:"children,omitempty"`
-	PRNumber  int            `json:"pr_number,omitempty"`
+	DependsOn string `json:"depends_on,omitempty"`
+	// RetryAfter is when the next automatic attempt of a job that ended with no
+	// report is queued. It is left out when no retry is pending.
+	RetryAfter *time.Time     `json:"retry_after,omitempty"`
+	Children   []childJobView `json:"children,omitempty"`
+	PRNumber   int            `json:"pr_number,omitempty"`
 	// PRState is open, merged or closed, once the job has a pull request.
 	PRState string `json:"pr_state,omitempty"`
 	// MergeGateDecision, MergeGateRisk and MergeGateReason are the merge
@@ -119,6 +122,7 @@ func (s *Server) job(r *http.Request, ticket tickets.Ticket) (job, error) {
 		Gate:              ticket.Gate,
 		ParentID:          ticket.ParentTicketID,
 		DependsOn:         ticket.DependsOn,
+		RetryAfter:        ticket.RetryAfter,
 		PRNumber:          ticket.PRNumber,
 		PRState:           ticket.PRState,
 		MergeGateDecision: ticket.MergeGateDecision,
