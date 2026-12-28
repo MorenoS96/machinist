@@ -41,10 +41,13 @@ dependency that produced nothing keeps its dependents queued too.
 | --- | --- |
 | `GET /machinist/jobs` | Lists the newest jobs. `?repo=owner/name` and `?source=linear` (or `?source=github`) filter them |
 | `GET /machinist/jobs/{id}` | Returns one job, including any direct triggered `children` |
+| `DELETE /machinist/jobs/{id}` | Deletes the job and its history. Returns `204` with no body, and `409` while the job is still `queued`, `running`, or `waiting`. Needs a full-scope token: a `read` or `run` token returns `403` |
 | `POST /machinist/jobs/{id}/approve` | Approves a job paused at a gate (`state: "waiting"`) so it resumes from the next step. Optional JSON body `{"reason": "..."}` (trimmed, max 1024 bytes). Requires `run` scope (`403` for `read` tokens or `viewer` users); returns `409` if the job is not `waiting` or the gate can no longer be resumed |
 | `POST /machinist/jobs/{id}/deny` | Denies a job paused at a gate (`state: "waiting"`), cancelling it. Optional JSON body `{"reason": "..."}` (trimmed, max 1024 bytes). Requires `run` scope (`403` for `read` tokens or `viewer` users); returns `409` if the job is not `waiting` |
 | `POST /machinist/jobs/{id}/cancel` | Stops a `queued`, `running`, or `waiting` job. Its pull request stays open |
 | `POST /machinist/jobs/{id}/rerun` | Runs an ended job again, on the same branch, and returns it. Optional JSON body `{"from_step": "review"}` resumes from that step's saved checkpoint, and `{"control_files": {"plan.md": "..."}}` starts the resumed run with those `$MACHINIST_DIR` files already written over the restored ones. `control_files` needs a `from_step`, and one invalid name or body over `65536` bytes rejects the whole request with `400`. Returns `409` while the job is `queued`, `running`, or `waiting`. A rerun by a person rearms the automatic retry cap |
+| `POST /machinist/jobs/{id}/notes` | Adds a note to the job's history without changing its state — how the failure fixer records what it decided. Requires `run` scope (`403` for `read` tokens or `viewer` users). JSON body `{"body": "..."}`, non-empty after trimming and at most 65536 bytes; returns `201` with `{"status":"ok"}`, or `400` when `body` is missing or empty |
+| `POST /machinist/jobs/{id}/fixer-claim` | The failure-fixer poller's one attempt on a job, so two poll ticks cannot both act on the same failure. Requires `run` scope (`403` for `read` tokens or `viewer` users). A successful claim returns `201` with `{"claimed":true}`; a job whose attempt is already claimed returns `409` with `{"claimed":false}`. Optional JSON body `{"release": true}` gives the attempt back and returns `200` with `{"claimed":false}`. An unknown job ID is not checked: claiming it returns `409` with `{"claimed":false}` and releasing returns `200` with `{"claimed":false}`. Only a human rerun resets the claim |
 
 ```sh
 # Approve or deny a job waiting at a gate
@@ -92,14 +95,14 @@ A job looks like this:
 | `pipeline`, `vars`, `title` | What the job runs, as in the request (`vars` includes `repo` plus resolved pipeline inputs; `preset` is also returned as a backwards-compatible alias of `pipeline`) |
 | `base_branch` | Target base branch when the job targets a non-default branch. Left out when targeting the repository's default branch |
 | `state` | Where the job is. See the table below |
-| `retry_after` | When the control plane will queue the next automatic attempt of a job that ended with no report, as an ISO 8601 timestamp. Present only while a retry is pending — left out once the attempts are used up, or after a person reruns the job |
+| `retry_after` | When the control plane will queue the next automatic attempt of a job that ended with no report, as an ISO 8601 timestamp. It appears in every job payload — `POST /machinist/run`, `GET /machinist/jobs` and `GET /machinist/jobs/{id}` — whenever a retry is pending, and is left out once the attempts are used up or after a person reruns the job. The first retry waits 30s, the second 60s, retries share the three-attempt cap, and a human rerun rearms it: see [Automatic retries](factory.md#automatic-retries) and [retry failed runs](designs/retry-failed-runs.md) |
 | `gate` | Present when a job is waiting at an [approval gate](factory.md#approval-gates) or has a recorded gate decision. While `waiting`, includes `step`, `message`, optional `details`, `waiting_since`, and optional `timeout_at`. `step` is a [loop](factory.md#loop-steps) child's step path (`loopName#i:childName`) when the gate is inside a loop. Once decided, retains decision history (`decided_by`, `decided_at`, `decision`, and optional `reason`) |
 | `parent_id` | The parent job's ID when this job was started by a `trigger:` step or `on_merge`. Left out otherwise |
 | `depends_on` | The job's ID when the job was started with `depends_on`. It stays `queued` until that job is `done` and its pull request merged |
 | `dependency` | Returned by `GET /api/v1/tickets/{id}` when the job has a `depends_on`: `id` is the dependency's job ID, `landed` is whether that job is `done` with its pull request merged — the same rule that keeps this job `queued` — and `title`, `state` and `pr_state` describe the dependency when its record exists. It sits beside `waiting_for` and `waiting_for_labels`, because a job can wait for both a dependency and a runner |
 | `children` | Returned by `GET /machinist/jobs/{id}` when this job triggered downstream child jobs. Each entry has `id`, `pipeline` (and alias `preset`), `state`, and `title` |
 | `current_step` | The pipeline step a running job is on, a [loop](factory.md#loop-steps) child's step path (`loopName#i:childName`) when the job is inside a loop. Empty when the job is not running, or has not started a step yet |
-| `steps` | Returned by `GET /machinist/jobs/{id}`: the pipeline's steps in order, each with `name` and `agents`, and for a [`loop:` step](factory.md#loop-steps) a `loop` block with `max_iterations` and its child `steps`. A finished run's stage names and `gate.step` use the same step paths, so they show which loop iteration a step ran in |
+| `steps` | Returned by `GET /api/v1/tickets/{id}` and by MCP [`get_job`](mcp.md), not by `GET /machinist/jobs/{id}`: the pipeline's steps in order, each with `name` and `agents`, and for a [`loop:` step](factory.md#loop-steps) a `loop` block with `max_iterations` and its child `steps` (MCP's `get_job` reports each step with its `state` and duration instead of its `agents`). A finished run's stage names and `gate.step` use the same step paths, so they show which loop iteration a step ran in |
 | `tokens` | Tokens the job's runs used, added up. It counts a run once the run ends |
 | `cost_usd` | What the job's runs cost in US dollars, added up as runs end. `null` until a run reports a cost. Some harnesses report tokens but no cost |
 | `pr_number`, `pr_state` | The job's pull request, once it has one |
@@ -124,5 +127,6 @@ has merged or closed.
 Steps run headless without mid-step Q&A; a job pauses only at an explicit `gate:` step in its
 pipeline. Calling `approve` or `deny` on a job that is not `waiting` returns `409`, cancelling a
 job that has ended returns `409`, and running a job again while it is `queued`, `running`, or
-`waiting` returns `409`. Calling a write route (`run`, `approve`, `deny`, `cancel`, `rerun`)
-with a `read`-scoped token or `viewer` session returns `403`. A missing job returns `404`.
+`waiting` returns `409`. Calling a write route (`run`, `approve`, `deny`, `cancel`, `rerun`, `notes`,
+`fixer-claim`) with a `read`-scoped token or `viewer` session returns `403`; deleting a job needs a
+full-scope token. A missing job returns `404`, except `fixer-claim`, which does not look the job up: an unknown ID returns `409` with `{"claimed":false}` (or `200` with `{"claimed":false}` when it is releasing an attempt).

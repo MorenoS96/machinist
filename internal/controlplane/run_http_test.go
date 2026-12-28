@@ -38,6 +38,86 @@ func (f *fixture) run(t *testing.T, key string) job {
 	return decodeJob(t, body)
 }
 
+func TestRunAPIJobReportsAPendingRetry(t *testing.T) {
+	f := newFixture(t)
+	created := f.run(t, "linear:ENG-143")
+
+	// A job with no scheduled retry leaves retry_after out of every payload.
+	if created.RetryAfter != nil {
+		t.Fatalf("run retry_after = %v on a job with no pending retry, want none", created.RetryAfter)
+	}
+	for _, path := range []string{"/machinist/jobs/" + created.ID, "/machinist/jobs"} {
+		response, body := f.call(t, http.MethodGet, path, f.token, nil)
+		if response.StatusCode != http.StatusOK {
+			t.Fatalf("GET %s = %d: %s", path, response.StatusCode, body)
+		}
+		if strings.Contains(string(body), "retry_after") {
+			t.Fatalf("GET %s reports retry_after with no retry pending: %s", path, body)
+		}
+	}
+
+	// A working transition carrying RetryAfter is how the engine schedules an
+	// automatic retry; the job's detail and its entry in the list show it.
+	retryAt := time.Now().Add(45 * time.Second).UTC()
+	if _, applied, err := f.store.Apply(t.Context(), created.ID, tickets.StateWorking, tickets.Transition{State: tickets.StateWorking, RetryAfter: &retryAt}); err != nil || !applied {
+		t.Fatalf("apply retry transition = %v, applied = %v", err, applied)
+	}
+	detail := f.getJob(t, created.ID)
+	if detail.RetryAfter == nil || !detail.RetryAfter.Equal(retryAt) {
+		t.Fatalf("GET /machinist/jobs/%s retry_after = %v, want %v", created.ID, detail.RetryAfter, retryAt)
+	}
+	response, body := f.call(t, http.MethodGet, "/machinist/jobs", f.token, nil)
+	var list struct {
+		Jobs []job `json:"jobs"`
+	}
+	if response.StatusCode != http.StatusOK || json.Unmarshal(body, &list) != nil {
+		t.Fatalf("GET /machinist/jobs = %d: %s", response.StatusCode, body)
+	}
+	if len(list.Jobs) != 1 || list.Jobs[0].ID != created.ID || list.Jobs[0].RetryAfter == nil || !list.Jobs[0].RetryAfter.Equal(retryAt) {
+		t.Fatalf("GET /machinist/jobs retry_after for %s = %v, want %v", created.ID, list.Jobs, retryAt)
+	}
+	// The wire shape matches MCP: an RFC3339 timestamp, omitted when there is none.
+	if !strings.Contains(string(body), `"retry_after":"`+retryAt.Format(time.RFC3339Nano)+`"`) {
+		t.Fatalf("GET /machinist/jobs retry_after is not RFC3339 %s: %s", retryAt.Format(time.RFC3339Nano), body)
+	}
+
+	// A transition that stops the job working drops the pending retry, whether
+	// the job finished or failed.
+	if _, applied, err := f.store.Apply(t.Context(), created.ID, tickets.StateWorking, tickets.Transition{State: tickets.StateDone}); err != nil || !applied {
+		t.Fatalf("finish job = %v, applied = %v", err, applied)
+	}
+	if finished := f.getJob(t, created.ID); finished.RetryAfter != nil {
+		t.Fatalf("retry_after = %v after the job was done, want none", finished.RetryAfter)
+	}
+
+	// A human rerun starts the job over with no retry pending.
+	response, body = f.call(t, http.MethodPost, "/machinist/jobs/"+created.ID+"/rerun", f.token, nil)
+	if response.StatusCode != http.StatusOK {
+		t.Fatalf("rerun = %d: %s", response.StatusCode, body)
+	}
+	if rerun := decodeJob(t, body); rerun.RetryAfter != nil || rerun.State != JobQueued {
+		t.Fatalf("rerun job = %+v, want a queued job with no retry_after", rerun)
+	}
+	if detail := f.getJob(t, created.ID); detail.RetryAfter != nil {
+		t.Fatalf("retry_after = %v after a rerun, want none", detail.RetryAfter)
+	}
+
+	// The deadline comes back when a later attempt schedules one, and goes when
+	// the attempts are spent and the job fails.
+	if _, applied, err := f.store.Apply(t.Context(), created.ID, tickets.StateWorking, tickets.Transition{State: tickets.StateWorking, RetryAfter: &retryAt}); err != nil || !applied {
+		t.Fatalf("apply retry transition = %v, applied = %v", err, applied)
+	}
+	if again := f.getJob(t, created.ID); again.RetryAfter == nil || !again.RetryAfter.Equal(retryAt) {
+		t.Fatalf("retry_after = %v after the retry was scheduled again, want %v", again.RetryAfter, retryAt)
+	}
+	if _, applied, err := f.store.Apply(t.Context(), created.ID, tickets.StateWorking, tickets.Transition{State: tickets.StateFailed}); err != nil || !applied {
+		t.Fatalf("fail job = %v, applied = %v", err, applied)
+	}
+	if failed := f.getJob(t, created.ID); failed.RetryAfter != nil {
+		t.Fatalf("retry_after = %v after the job failed, want none", failed.RetryAfter)
+	}
+}
+
 func TestRunCreatesAQueuedJobAndAKeyRepeatsIt(t *testing.T) {
 	f := newFixture(t)
 	first := f.run(t, "linear:ENG-142")
