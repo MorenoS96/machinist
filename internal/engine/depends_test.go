@@ -12,12 +12,93 @@ func newDepTicket(t *testing.T, e *Engine, dependsOn string) tickets.Ticket {
 	t.Helper()
 	ticket, _, err := e.Store.CreateTicket(t.Context(), tickets.NewTicket{
 		Source: "api", Repo: "owner/repo", Title: "Title", Body: "THE REQUEST",
-		Agent: "default", CreatedBy: "alice", SourceKey: "key:" + t.Name() + ":child", DependsOn: dependsOn,
+		Agent: "default", CreatedBy: "alice", SourceKey: "key:" + t.Name() + ":child:" + dependsOn, DependsOn: dependsOn,
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
+	// CreateTicket is idempotent on the source key: a colliding key would hand
+	// back a different ticket and the assertions below would pass vacuously.
+	if ticket.DependsOn != dependsOn {
+		t.Fatalf("child %s depends_on = %q, want %q", ticket.ID, ticket.DependsOn, dependsOn)
+	}
 	return ticket
+}
+
+// DependencyLanded is the one rule that decides whether a job may start: the
+// job it waits for must be done, and its pull request merged if it had one.
+// Assign uses it; the job-detail API reports it so a person can see why a job
+// is still queued.
+func TestDependencyLanded(t *testing.T) {
+	e := newEngine(t)
+	landed := func(child tickets.Ticket) bool {
+		t.Helper()
+		return e.DependencyLanded(t.Context(), child)
+	}
+
+	if !landed(newTicket(t, e, "api")) {
+		t.Fatal("a job with no dependency is not waiting on anything")
+	}
+
+	dep, _, err := e.Store.CreateTicket(t.Context(), tickets.NewTicket{Source: "api", Repo: "owner/repo", Title: "Dep", Body: "REQ", Agent: "default", CreatedBy: "alice", SourceKey: "key:" + t.Name() + ":dep"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	child := newDepTicket(t, e, dep.ID)
+	if landed(child) {
+		t.Fatalf("child landed while the dependency is still %s", ticketOf(t, e, dep.ID).State)
+	}
+
+	// The dependency is done, but its pull request has not merged.
+	if _, _, err := e.Store.Apply(t.Context(), dep.ID, tickets.StateWorking, tickets.Transition{State: tickets.StatePRReady, PRNumber: 42}); err != nil {
+		t.Fatal(err)
+	}
+	if got := ticketOf(t, e, dep.ID); got.State != tickets.StatePRReady || got.PRState != tickets.PROpen {
+		t.Fatalf("dependency = %+v", got)
+	}
+	if landed(child) {
+		t.Fatal("a dependency that is only pr_ready has not landed")
+	}
+	if _, _, err := e.Store.Apply(t.Context(), dep.ID, tickets.StatePRReady, tickets.Transition{State: tickets.StateDone}); err != nil {
+		t.Fatal(err)
+	}
+	if got := ticketOf(t, e, dep.ID); got.State != tickets.StateDone || got.PRState != tickets.PROpen {
+		t.Fatalf("dependency = %+v", got)
+	}
+	if landed(child) {
+		t.Fatal("a dependency done with its pull request still open has not landed")
+	}
+
+	// The pull request merges.
+	merged := time.Date(2026, 11, 20, 10, 30, 0, 0, time.UTC)
+	if _, _, err := e.Store.Apply(t.Context(), dep.ID, tickets.StateDone, tickets.Transition{State: tickets.StateDone, MergedAt: &merged}); err != nil {
+		t.Fatal(err)
+	}
+	if got := ticketOf(t, e, dep.ID); got.State != tickets.StateDone || got.PRState != tickets.PRMerged {
+		t.Fatalf("dependency = %+v", got)
+	}
+	if !landed(child) {
+		t.Fatal("a dependency done with its pull request merged has landed")
+	}
+
+	// A dependency that ends done without ever opening a pull request, as every
+	// pipeline with pull_request: false does, has landed.
+	bare, _, err := e.Store.CreateTicket(t.Context(), tickets.NewTicket{Source: "api", Repo: "owner/repo", Title: "Dep without a PR", Body: "REQ", Agent: "default", CreatedBy: "alice", SourceKey: "key:" + t.Name() + ":bare"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	noPRChild := newDepTicket(t, e, bare.ID)
+	if _, _, err := e.Store.Apply(t.Context(), bare.ID, tickets.StateWorking, tickets.Transition{State: tickets.StateDone}); err != nil {
+		t.Fatal(err)
+	}
+	if !landed(noPRChild) {
+		t.Fatalf("dependency %+v landed = false, want true for a done job with no pull request", bare)
+	}
+
+	// A dependency that does not exist does not block.
+	if !landed(newDepTicket(t, e, "t_nonexistent")) {
+		t.Fatal("a dependency that cannot be found should not keep the job queued")
+	}
 }
 
 func TestAJobWaitsForItsDependencyToMerge(t *testing.T) {

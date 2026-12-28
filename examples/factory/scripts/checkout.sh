@@ -6,7 +6,7 @@ delay="${MACHINIST_CLONE_RETRY_DELAY:-2}"
 attempt=1
 while true; do
   status=0
-  gh repo clone "$MACHINIST_REPO" . -- --quiet || status=$?
+  gh repo clone "$MACHINIST_REPO" . --no-upstream -- --quiet || status=$?
   if [ "$status" -eq 0 ]; then
     break
   fi

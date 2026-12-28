@@ -478,11 +478,12 @@ func EffectiveRunsOn(preset factory.Preset, ticketRunsOn []string) []string {
 	return preset.RunsOn
 }
 
-// dependencyLanded reports whether a job's dependency has finished: done,
+// DependencyLanded reports whether a job's dependency has finished: done,
 // with its pull request merged when it had one. A dependency that is gone or
 // never existed does not block. Jobs are only claimed once this holds, so a
-// queued job with an unfinished dependency simply waits for a runner.
-func (e *Engine) dependencyLanded(ctx context.Context, ticket tickets.Ticket) bool {
+// queued job with an unfinished dependency simply waits for a runner. The
+// job-detail API reports it too, so this is the only place the rule lives.
+func (e *Engine) DependencyLanded(ctx context.Context, ticket tickets.Ticket) bool {
 	if ticket.DependsOn == "" {
 		return true
 	}
@@ -505,7 +506,7 @@ func (e *Engine) Assign(ctx context.Context, runnerName string, harnesses, label
 	pinned := maps.Clone(e.pinned)
 	e.mu.RUnlock()
 	accept := func(ticket tickets.Ticket) bool {
-		if !e.dependencyLanded(ctx, ticket) {
+		if !e.DependencyLanded(ctx, ticket) {
 			return false
 		}
 		cfg := current

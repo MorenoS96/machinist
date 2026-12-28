@@ -359,6 +359,23 @@ func TestAStepWithNoReportedCostShowsItUnknown(t *testing.T) {
 	}
 }
 
+// A fork clone carries an upstream remote that gh treats as its base, which
+// once opened a job's pull request against the parent repository. Every step
+// pins GH_REPO to the job's repository so gh can never pick the parent.
+func TestStepsSeeTheJobRepositoryAsTheGitHubDefault(t *testing.T) {
+	result, workspace := run(t, stepsRequest(Step{Name: "repo", Run: `printf '%s' "$GH_REPO" > "$MACHINIST_DIR/../ghrepo"`}))
+	if result.State != StateSucceeded {
+		t.Fatalf("result = %+v", result)
+	}
+	body, err := os.ReadFile(filepath.Join(filepath.Dir(workspace.Control), "ghrepo"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(body) != "owner/repo" {
+		t.Fatalf("GH_REPO = %q", string(body))
+	}
+}
+
 func TestStepsCanCallTheRunningMachinist(t *testing.T) {
 	executable, err := os.Executable()
 	if err != nil {
