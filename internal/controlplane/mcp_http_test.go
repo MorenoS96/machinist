@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -942,6 +943,316 @@ func TestMCPRunJobDependsOn(t *testing.T) {
 	})
 	if !automation.IsError || !strings.Contains(automation.Content[0].Text, "depends_on cannot be used with an automation run") {
 		t.Fatalf("automation with depends_on = %+v", automation)
+	}
+}
+
+// mcpDependencyView and mcpWaitView decode the keys a job payload carries, so
+// the tests can compare run_job, get_job and a list_jobs entry without naming
+// every field of each struct.
+type mcpDependencyView struct {
+	ID      string `json:"id"`
+	Landed  bool   `json:"landed"`
+	Title   string `json:"title"`
+	State   string `json:"state"`
+	PRState string `json:"pr_state"`
+}
+
+type mcpWaitView struct {
+	ID               string             `json:"id"`
+	State            string             `json:"state"`
+	DependsOn        string             `json:"depends_on"`
+	Dependency       *mcpDependencyView `json:"dependency"`
+	WaitingFor       []string           `json:"waiting_for"`
+	WaitingForLabels []string           `json:"waiting_for_labels"`
+}
+
+func findJob(t *testing.T, token string, f *fixture, id string) mcpWaitView {
+	t.Helper()
+	listed := decodeMCPToolJSON[struct {
+		Jobs []mcpWaitView `json:"jobs"`
+	}](t, f.mcpTool(t, token, "list_jobs", map[string]any{}))
+	for _, job := range listed.Jobs {
+		if job.ID == id {
+			return job
+		}
+	}
+	t.Fatalf("list_jobs = %+v, missing %s", listed, id)
+	return mcpWaitView{}
+}
+
+// MCP tells a client why a queued job is queued: the dependency it is waiting
+// for and the runner requirements no online runner satisfies, the same keys the
+// job-detail API returns.
+func TestMCPSurfacesDependencyAndRunnerWait(t *testing.T) {
+	f := newFixture(t)
+	f.connect(t)
+	ctx := t.Context()
+	runToken := f.newScopedToken(t, "grokbot", tickets.ScopeRun)
+	readToken := f.newScopedToken(t, "mcp-observer", tickets.ScopeRead)
+
+	parent := decodeMCPToolJSON[mcpRunJobResult](t, f.mcpTool(t, runToken, "run_job", map[string]any{
+		"repo":    "owner/repo",
+		"prompt":  "Fix the flaky test",
+		"key":     "parent-key",
+		"runs_on": []string{"gpu"},
+	}))
+
+	childResult := f.mcpTool(t, runToken, "run_job", map[string]any{
+		"repo":       "owner/repo",
+		"prompt":     "Follow up on the fix",
+		"runs_on":    []string{"gpu"},
+		"depends_on": "parent-key",
+	})
+	child := decodeMCPToolJSON[mcpRunJobResult](t, childResult)
+
+	// run_job's own result names the job it waits for, which is still working.
+	if child.DependsOn != parent.ID {
+		t.Fatalf("run_job depends_on = %q, want %s", child.DependsOn, parent.ID)
+	}
+	if !child.Created || child.State != JobQueued {
+		t.Fatalf("run_job child = %+v, want a created queued job", child)
+	}
+	started := decodeMCPToolJSON[mcpWaitView](t, childResult)
+	if started.Dependency == nil || started.Dependency.ID != parent.ID || started.Dependency.Landed {
+		t.Fatalf("run_job dependency = %+v, want unlanded %s", started.Dependency, parent.ID)
+	}
+	if started.Dependency.Title != parent.Title || started.Dependency.State != tickets.StateWorking || started.Dependency.PRState != "" {
+		t.Fatalf("run_job dependency view = %+v, want title %q and state %s", started.Dependency, parent.Title, tickets.StateWorking)
+	}
+
+	// A job with no dependency has no dependency key at all.
+	parentDetail := decodeMCPToolJSON[mcpWaitView](t, f.mcpTool(t, readToken, "get_job", map[string]any{"id": parent.ID}))
+	if parentDetail.Dependency != nil {
+		t.Fatalf("get_job dependency of a job with none = %+v", parentDetail.Dependency)
+	}
+
+	// An online runner that lacks the job's label keeps the runner wait visible,
+	// so the dependency wait and the runner wait show up at once.
+	if err := f.store.RecordRunner(ctx, "laptop", "local", []string{protocol.StepsHarness}, []string{"cpu"}, 1, true); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.server.engine.Tick(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	detail := decodeMCPToolJSON[mcpWaitView](t, f.mcpTool(t, readToken, "get_job", map[string]any{"id": child.ID}))
+	if detail.Dependency == nil || detail.Dependency.ID != parent.ID || detail.Dependency.Landed {
+		t.Fatalf("get_job dependency = %+v, want unlanded %s", detail.Dependency, parent.ID)
+	}
+	if detail.Dependency.Title != parent.Title || detail.Dependency.State != tickets.StateWorking || detail.Dependency.PRState != "" {
+		t.Fatalf("get_job dependency view = %+v", detail.Dependency)
+	}
+	if len(detail.WaitingForLabels) != 1 || detail.WaitingForLabels[0] != "gpu" {
+		t.Fatalf("get_job waiting_for_labels = %v, want [gpu]", detail.WaitingForLabels)
+	}
+	if len(detail.WaitingFor) != 0 {
+		t.Fatalf("get_job waiting_for = %v, want empty: the online runner has the harness", detail.WaitingFor)
+	}
+
+	// list_jobs carries the same keys for the same job.
+	listed := findJob(t, readToken, f, child.ID)
+	if listed.Dependency == nil || listed.Dependency.ID != parent.ID || listed.Dependency.Landed {
+		t.Fatalf("list_jobs dependency = %+v, want unlanded %s", listed.Dependency, parent.ID)
+	}
+	if listed.Dependency.Title != parent.Title || listed.Dependency.State != tickets.StateWorking {
+		t.Fatalf("list_jobs dependency view = %+v", listed.Dependency)
+	}
+	if len(listed.WaitingForLabels) != 1 || listed.WaitingForLabels[0] != "gpu" {
+		t.Fatalf("list_jobs waiting_for_labels = %v, want [gpu]", listed.WaitingForLabels)
+	}
+	if len(listed.WaitingFor) != 0 {
+		t.Fatalf("list_jobs waiting_for = %v, want empty", listed.WaitingFor)
+	}
+
+	// MCP agrees with the job-detail API on the same job at the same moment.
+	httpResponse, httpBody := f.call(t, http.MethodGet, "/api/v1/tickets/"+child.ID, readToken, nil)
+	var httpDetail struct {
+		Dependency       mcpDependencyView `json:"dependency"`
+		WaitingForLabels []string          `json:"waiting_for_labels"`
+	}
+	if httpResponse.StatusCode != http.StatusOK || json.Unmarshal(httpBody, &httpDetail) != nil {
+		t.Fatalf("GET /api/v1/tickets/%s = %d: %s", child.ID, httpResponse.StatusCode, httpBody)
+	}
+	if httpDetail.Dependency.ID != detail.Dependency.ID || httpDetail.Dependency.Landed != detail.Dependency.Landed {
+		t.Fatalf("MCP dependency %+v disagrees with HTTP %+v", detail.Dependency, httpDetail.Dependency)
+	}
+	if !slices.Equal(httpDetail.WaitingForLabels, detail.WaitingForLabels) {
+		t.Fatalf("MCP waiting_for_labels = %v, HTTP = %v", detail.WaitingForLabels, httpDetail.WaitingForLabels)
+	}
+
+	// A runner that advertises the labels clears the runner wait, even while the
+	// dependency wait is still in place.
+	response, body := f.call(t, http.MethodPost, "/api/v1/runners/poll", f.token, protocol.PollRequest{
+		Harnesses: []string{protocol.StepsHarness},
+		Labels:    []string{"gpu"},
+		Kind:      "local",
+		Slots:     1,
+		Probed:    true,
+	})
+	if response.StatusCode != http.StatusOK {
+		t.Fatalf("poll with gpu = %d: %s", response.StatusCode, body)
+	}
+	var claimed runner.RunRequest
+	if err := json.Unmarshal(body, &claimed); err != nil {
+		t.Fatal(err)
+	}
+	waited := decodeMCPToolJSON[mcpWaitView](t, f.mcpTool(t, readToken, "get_job", map[string]any{"id": child.ID}))
+	if len(waited.WaitingFor) != 0 || len(waited.WaitingForLabels) != 0 {
+		t.Fatalf("get_job after a gpu runner came online = waiting_for %v, waiting_for_labels %v, want neither", waited.WaitingFor, waited.WaitingForLabels)
+	}
+	if waited.Dependency == nil || waited.Dependency.ID != parent.ID || waited.Dependency.Landed {
+		t.Fatalf("get_job dependency after the runner wait cleared = %+v", waited.Dependency)
+	}
+
+	// landed follows the engine's rule, not the mere presence of depends_on:
+	// the dependency is only landed once it is done with its pull request merged.
+	dependency, err := f.store.Ticket(ctx, parent.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.github.SetBranchPR(dependency.Branch(), 7, "OPEN", false)
+	completion := protocol.Completion{State: tickets.RunSucceeded, Report: &protocol.Report{Outcome: "pr_ready", Summary: "Opened PR #7."}}
+	if response, body = f.call(t, http.MethodPost, "/api/v1/runs/"+claimed.RunID+"/complete", f.token, completion); response.StatusCode != http.StatusNoContent {
+		t.Fatalf("complete = %d: %s", response.StatusCode, body)
+	}
+	landed := decodeMCPToolJSON[mcpWaitView](t, f.mcpTool(t, readToken, "get_job", map[string]any{"id": child.ID}))
+	if landed.Dependency == nil || landed.Dependency.State != tickets.StatePRReady || landed.Dependency.PRState != tickets.PROpen || landed.Dependency.Landed {
+		t.Fatalf("get_job dependency while its pull request is open = %+v", landed.Dependency)
+	}
+
+	f.github.SetBranchPR(dependency.Branch(), 7, "MERGED", false)
+	if err := f.server.engine.CheckPRs(ctx); err != nil {
+		t.Fatal(err)
+	}
+	landed = decodeMCPToolJSON[mcpWaitView](t, f.mcpTool(t, readToken, "get_job", map[string]any{"id": child.ID}))
+	if landed.Dependency == nil || !landed.Dependency.Landed || landed.Dependency.State != tickets.StateDone || landed.Dependency.PRState != tickets.PRMerged {
+		t.Fatalf("get_job dependency after the pull request merged = %+v", landed.Dependency)
+	}
+	listed = findJob(t, readToken, f, child.ID)
+	if listed.Dependency == nil || !listed.Dependency.Landed {
+		t.Fatalf("list_jobs dependency after the pull request merged = %+v", listed.Dependency)
+	}
+}
+
+// A queued job with no dependency and no runner online waits for neither, and a
+// job that is running or done reports neither, even when it depends_on a job.
+func TestMCPReportsNoWaitForJobsThatAreNotBlockedOnARunner(t *testing.T) {
+	f := newFixture(t)
+	f.connect(t)
+	ctx := t.Context()
+	runToken := f.newScopedToken(t, "grokbot", tickets.ScopeRun)
+	readToken := f.newScopedToken(t, "mcp-observer", tickets.ScopeRead)
+
+	queued := decodeMCPToolJSON[mcpRunJobResult](t, f.mcpTool(t, runToken, "run_job", map[string]any{
+		"repo":    "owner/repo",
+		"prompt":  "Train the model",
+		"runs_on": []string{"gpu"},
+		"key":     "no-runner-key",
+	}))
+	if err := f.server.engine.Tick(ctx); err != nil {
+		t.Fatal(err)
+	}
+	result := f.mcpTool(t, readToken, "get_job", map[string]any{"id": queued.ID})
+	detail := decodeMCPToolJSON[mcpWaitView](t, result)
+	if detail.State != JobQueued {
+		t.Fatalf("get_job state = %q, want queued", detail.State)
+	}
+	if detail.Dependency != nil || len(detail.WaitingFor) != 0 || len(detail.WaitingForLabels) != 0 {
+		t.Fatalf("queued job with no runner online = %+v, want no dependency or wait keys", detail)
+	}
+	if strings.Contains(result.Content[0].Text, "waiting_for") {
+		t.Fatalf("no runner online still emitted a wait key: %s", result.Content[0].Text)
+	}
+	listed := findJob(t, readToken, f, queued.ID)
+	if listed.Dependency != nil || len(listed.WaitingFor) != 0 || len(listed.WaitingForLabels) != 0 {
+		t.Fatalf("list_jobs entry for a job no runner can take = %+v", listed)
+	}
+}
+
+// A job whose dependency record is gone is not blocked by it: landed follows
+// Engine.DependencyLanded, not the presence of depends_on, and the payload
+// carries only the id and the engine's answer.
+func TestMCPDependencyFollowsTheEngineAndClearsWhenTheJobRuns(t *testing.T) {
+	f := newFixture(t)
+	f.connect(t)
+	ctx := t.Context()
+	readToken := f.newScopedToken(t, "mcp-observer", tickets.ScopeRead)
+
+	ghost, _, err := f.store.CreateTicket(ctx, tickets.NewTicket{
+		Source: "api", Repo: "owner/repo", Title: "Ghost dependency", Body: "Do it",
+		Agent: "default", CreatedBy: "alice", SourceKey: "ghost-key", DependsOn: "t_missing-dependency",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.server.engine.Tick(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	ticket, err := f.store.Ticket(ctx, ghost.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.github.SetBranchPR(ticket.Branch(), 9, "OPEN", false)
+	result := f.mcpTool(t, readToken, "get_job", map[string]any{"id": ghost.ID})
+	detail := decodeMCPToolJSON[mcpWaitView](t, result)
+	if detail.DependsOn != "t_missing-dependency" {
+		t.Fatalf("depends_on = %q, want t_missing-dependency", detail.DependsOn)
+	}
+	if detail.Dependency == nil {
+		t.Fatalf("get_job dependency = nil while depends_on is set: %s", result.Content[0].Text)
+	}
+	if detail.Dependency.ID != "t_missing-dependency" || detail.Dependency.Title != "" || detail.Dependency.State != "" || detail.Dependency.PRState != "" {
+		t.Fatalf("get_job dependency view = %+v, want only id and landed for a missing record", detail.Dependency)
+	}
+	if detail.Dependency.Landed != f.server.engine.DependencyLanded(ctx, ticket) || !detail.Dependency.Landed {
+		t.Fatalf("landed = %v, want %v: MCP must follow Engine.DependencyLanded, not depends_on alone",
+			detail.Dependency.Landed, f.server.engine.DependencyLanded(ctx, ticket))
+	}
+	if len(detail.WaitingFor) != 0 || len(detail.WaitingForLabels) != 0 {
+		t.Fatalf("queued job no runner needs to satisfy = waiting_for %v, waiting_for_labels %v", detail.WaitingFor, detail.WaitingForLabels)
+	}
+
+	// Once a runner claims the job the wait keys go away, but depends_on and its
+	// dependency record stay, because the job still depends on that job.
+	response, body := f.call(t, http.MethodPost, "/api/v1/runners/poll", f.token, protocol.PollRequest{
+		Harnesses: []string{protocol.StepsHarness},
+		Kind:      "local",
+		Slots:     1,
+		Probed:    true,
+	})
+	if response.StatusCode != http.StatusOK {
+		t.Fatalf("poll = %d: %s", response.StatusCode, body)
+	}
+	var claimed runner.RunRequest
+	if err := json.Unmarshal(body, &claimed); err != nil {
+		t.Fatal(err)
+	}
+	running := decodeMCPToolJSON[mcpWaitView](t, f.mcpTool(t, readToken, "get_job", map[string]any{"id": ghost.ID}))
+	if running.Dependency == nil || running.Dependency.ID != "t_missing-dependency" || !running.Dependency.Landed {
+		t.Fatalf("running job dependency = %+v", running.Dependency)
+	}
+	if len(running.WaitingFor) != 0 || len(running.WaitingForLabels) != 0 {
+		t.Fatalf("running job = waiting_for %v, waiting_for_labels %v, want neither", running.WaitingFor, running.WaitingForLabels)
+	}
+
+	completion := protocol.Completion{State: tickets.RunSucceeded, Report: &protocol.Report{Outcome: "pr_ready", Summary: "Opened PR #9."}}
+	if response, body = f.call(t, http.MethodPost, "/api/v1/runs/"+claimed.RunID+"/complete", f.token, completion); response.StatusCode != http.StatusNoContent {
+		t.Fatalf("complete = %d: %s", response.StatusCode, body)
+	}
+	f.github.SetBranchPR(ticket.Branch(), 9, "MERGED", false)
+	if err := f.server.engine.CheckPRs(ctx); err != nil {
+		t.Fatal(err)
+	}
+	done := decodeMCPToolJSON[mcpWaitView](t, f.mcpTool(t, readToken, "get_job", map[string]any{"id": ghost.ID}))
+	if done.State != JobDone {
+		t.Fatalf("done job state = %q", done.State)
+	}
+	if done.Dependency == nil || !done.Dependency.Landed {
+		t.Fatalf("done job dependency = %+v", done.Dependency)
+	}
+	if len(done.WaitingFor) != 0 || len(done.WaitingForLabels) != 0 {
+		t.Fatalf("done job = waiting_for %v, waiting_for_labels %v, want neither", done.WaitingFor, done.WaitingForLabels)
 	}
 }
 
