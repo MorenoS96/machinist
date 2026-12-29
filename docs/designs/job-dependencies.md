@@ -1,6 +1,6 @@
 # Design: job dependencies
 
-Status: in progress · Author: (agent) · Ticket: job-dependency-parity · Slices: 1 of 3
+Status: implemented · Author: (agent) · Ticket: job-dependency-parity · Slices: 3 of 3
 
 ## Problem
 
@@ -27,9 +27,9 @@ One exported rule answers "has this job's dependency landed?" and every surface 
   claim it.
 - `GET /api/v1/tickets/{id}` returns a `dependency` object whenever the job has
   `depends_on`, describing *what* it waits for and *whether* it has landed.
-- Later slices give MCP `depends_on` in `run_job`, `get_job` and `list_jobs`, and give the
-  web job page a status sentence and a link to the dependency instead of "waiting for a
-  runner".
+- MCP's `run_job`, `get_job` and `list_jobs` report the same `dependency`, `waiting_for` and
+  `waiting_for_labels` keys beside `depends_on`, and the web job page shows a status sentence
+  and a "Depends on" link instead of "waiting for a runner".
 
 ## The rule
 
@@ -87,5 +87,5 @@ tested with the UI.
 
 `internal/engine/engine.go` (the exported rule), `internal/engine/depends_test.go`,
 `internal/controlplane/tickets_http.go`, `internal/controlplane/tickets_http_test.go`,
-`docs/run-api.md`. Slices 2 and 3 add `internal/controlplane/mcp_http.go`, `docs/mcp.md`
-and `internal/controlplane/web/src/`.
+`docs/run-api.md` (slice 1). Slice 2 adds `internal/controlplane/mcp_http.go` and `docs/mcp.md`;
+slice 3 adds `internal/controlplane/web/src/`.
