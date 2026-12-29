@@ -156,7 +156,11 @@ Today everything keys on a **unique step name**: `RunRequest.ResumeFromStep`,
       added there is silently dropped on save).
 - [ ] Job detail: expose per-iteration stage results (paths) so the UI can show
       `iteration i/N`.
-- [ ] `mcp_http.go` `buildMCPSteps` — loop shape.
+- [x] `mcp_http.go` `buildMCPSteps` — loop shape. Executed iterations are shown by step
+      path (`loopName#i:childName`, one entry per iteration, replacing the loop entry), and
+      only the pre-run loop entry carries `loop.max_iterations` plus its planned child
+      `steps`, each in the loop entry's own state (`pending`/`skipped`). `break_when` and
+      `on_exhaust` stay on the pipeline source view, not the MCP job payload.
 
 ## Slice 5 — web UI (`internal/controlplane/web/src/`)
 

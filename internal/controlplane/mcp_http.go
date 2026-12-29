@@ -578,11 +578,19 @@ type mcpJobSummary struct {
 	UpdatedAt        time.Time      `json:"updated_at"`
 }
 
+// mcpStepLoop is the loop: block of a loop step that has not run yet: how
+// often it repeats and the child steps it plans to run.
+type mcpStepLoop struct {
+	MaxIterations int          `json:"max_iterations"`
+	Steps         []mcpJobStep `json:"steps"`
+}
+
 type mcpJobStep struct {
-	Name           string `json:"name"`
-	State          string `json:"state"`
-	DurationMillis int64  `json:"duration_millis,omitempty"`
-	Error          string `json:"error,omitempty"`
+	Name           string       `json:"name"`
+	State          string       `json:"state"`
+	DurationMillis int64        `json:"duration_millis,omitempty"`
+	Error          string       `json:"error,omitempty"`
+	Loop           *mcpStepLoop `json:"loop,omitempty"`
 }
 
 type mcpJobDetail struct {
@@ -1247,7 +1255,7 @@ func buildMCPSteps(preset []stepView, latestRun *tickets.Run, started []string) 
 	if latestRun == nil {
 		steps := make([]mcpJobStep, 0, len(preset))
 		for _, step := range preset {
-			steps = append(steps, mcpJobStep{Name: step.Name, State: "pending"})
+			steps = append(steps, mcpJobStep{Name: step.Name, State: "pending", Loop: mcpLoopView(step.Loop, "pending")})
 		}
 		return steps
 	}
@@ -1319,10 +1327,23 @@ func buildMCPSteps(preset []stepView, latestRun *tickets.Run, started []string) 
 			}
 		}
 		if !appended {
-			steps = append(steps, mcpJobStep{Name: step.Name, State: unreached})
+			steps = append(steps, mcpJobStep{Name: step.Name, State: unreached, Loop: mcpLoopView(step.Loop, unreached)})
 		}
 	}
 	return steps
+}
+
+// mcpLoopView mirrors a loop step's planned shape while the loop itself has
+// not run; its children report the same state as the loop entry.
+func mcpLoopView(loop *stepViewLoop, state string) *mcpStepLoop {
+	if loop == nil {
+		return nil
+	}
+	children := make([]mcpJobStep, 0, len(loop.Steps))
+	for _, child := range loop.Steps {
+		children = append(children, mcpJobStep{Name: child.Name, State: state, Loop: mcpLoopView(child.Loop, state)})
+	}
+	return &mcpStepLoop{MaxIterations: loop.MaxIterations, Steps: children}
 }
 
 func (s *Server) mcpGetJobOutput(ctx context.Context, raw []byte) (any, error) {
