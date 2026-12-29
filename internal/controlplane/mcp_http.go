@@ -536,31 +536,46 @@ func mcpJobState(ticket tickets.Ticket, runs []tickets.Run) string {
 	return jobState(ticket, runs)
 }
 
+// mcpDependency names the job a job waits for. landed is the engine's own
+// answer, the one Assign uses, so MCP can never call a job unblocked while the
+// engine still refuses to claim it. title, state and pr_state are absent when
+// the dependency's record is gone.
+type mcpDependency struct {
+	ID      string `json:"id"`
+	Landed  bool   `json:"landed"`
+	Title   string `json:"title,omitempty"`
+	State   string `json:"state,omitempty"`
+	PRState string `json:"pr_state,omitempty"`
+}
+
 type mcpJobSummary struct {
-	ID          string        `json:"id"`
-	Title       string        `json:"title"`
-	Repo        string        `json:"repo"`
-	BaseBranch  string        `json:"base_branch,omitempty"`
-	Pipeline    string        `json:"pipeline"`
-	Preset      string        `json:"preset"`
-	Harness     string        `json:"harness,omitempty"`
-	Model       string        `json:"model,omitempty"`
-	RunsOn      []string      `json:"runs_on,omitempty"`
-	Source      string        `json:"source"`
-	SourceURL   string        `json:"source_url,omitempty"`
-	State       string        `json:"state"`
-	Gate        *tickets.Gate `json:"gate,omitempty"`
-	ParentID    string        `json:"parent_id,omitempty"`
-	DependsOn   string        `json:"depends_on,omitempty"`
-	RetryAfter  *time.Time    `json:"retry_after,omitempty"`
-	CurrentStep string        `json:"current_step,omitempty"`
-	PRNumber    int           `json:"pr_number,omitempty"`
-	PRState     string        `json:"pr_state,omitempty"`
-	PRURL       string        `json:"pr_url,omitempty"`
-	MergeGate   *mcpMergeGate `json:"merge_gate,omitempty"`
-	CreatedBy   string        `json:"created_by"`
-	CreatedAt   time.Time     `json:"created_at"`
-	UpdatedAt   time.Time     `json:"updated_at"`
+	ID               string         `json:"id"`
+	Title            string         `json:"title"`
+	Repo             string         `json:"repo"`
+	BaseBranch       string         `json:"base_branch,omitempty"`
+	Pipeline         string         `json:"pipeline"`
+	Preset           string         `json:"preset"`
+	Harness          string         `json:"harness,omitempty"`
+	Model            string         `json:"model,omitempty"`
+	RunsOn           []string       `json:"runs_on,omitempty"`
+	Source           string         `json:"source"`
+	SourceURL        string         `json:"source_url,omitempty"`
+	State            string         `json:"state"`
+	Gate             *tickets.Gate  `json:"gate,omitempty"`
+	ParentID         string         `json:"parent_id,omitempty"`
+	DependsOn        string         `json:"depends_on,omitempty"`
+	Dependency       *mcpDependency `json:"dependency,omitempty"`
+	WaitingFor       []string       `json:"waiting_for,omitempty"`
+	WaitingForLabels []string       `json:"waiting_for_labels,omitempty"`
+	RetryAfter       *time.Time     `json:"retry_after,omitempty"`
+	CurrentStep      string         `json:"current_step,omitempty"`
+	PRNumber         int            `json:"pr_number,omitempty"`
+	PRState          string         `json:"pr_state,omitempty"`
+	PRURL            string         `json:"pr_url,omitempty"`
+	MergeGate        *mcpMergeGate  `json:"merge_gate,omitempty"`
+	CreatedBy        string         `json:"created_by"`
+	CreatedAt        time.Time      `json:"created_at"`
+	UpdatedAt        time.Time      `json:"updated_at"`
 }
 
 type mcpJobStep struct {
@@ -571,39 +586,42 @@ type mcpJobStep struct {
 }
 
 type mcpJobDetail struct {
-	ID            string            `json:"id"`
-	Title         string            `json:"title"`
-	Repo          string            `json:"repo"`
-	BaseBranch    string            `json:"base_branch,omitempty"`
-	Pipeline      string            `json:"pipeline"`
-	Preset        string            `json:"preset"`
-	Harness       string            `json:"harness,omitempty"`
-	Model         string            `json:"model,omitempty"`
-	RunsOn        []string          `json:"runs_on,omitempty"`
-	Vars          map[string]string `json:"vars,omitempty"`
-	Source        string            `json:"source"`
-	SourceURL     string            `json:"source_url,omitempty"`
-	State         string            `json:"state"`
-	Gate          *tickets.Gate     `json:"gate,omitempty"`
-	ParentID      string            `json:"parent_id,omitempty"`
-	DependsOn     string            `json:"depends_on,omitempty"`
-	RetryAfter    *time.Time        `json:"retry_after,omitempty"`
-	Children      []childJobView    `json:"children,omitempty"`
-	CurrentStep   string            `json:"current_step,omitempty"`
-	LatestAction  string            `json:"latest_action,omitempty"`
-	Steps         []mcpJobStep      `json:"steps"`
-	PRNumber      int               `json:"pr_number,omitempty"`
-	PRState       string            `json:"pr_state,omitempty"`
-	PRURL         string            `json:"pr_url,omitempty"`
-	MergeGate     *mcpMergeGate     `json:"merge_gate,omitempty"`
-	LatestRunID   string            `json:"latest_run_id,omitempty"`
-	Summary       string            `json:"summary,omitempty"`
-	LatestMessage string            `json:"latest_message,omitempty"`
-	Tokens        int64             `json:"tokens"`
-	CostUSD       *float64          `json:"cost_usd"`
-	CreatedBy     string            `json:"created_by"`
-	CreatedAt     time.Time         `json:"created_at"`
-	UpdatedAt     time.Time         `json:"updated_at"`
+	ID               string            `json:"id"`
+	Title            string            `json:"title"`
+	Repo             string            `json:"repo"`
+	BaseBranch       string            `json:"base_branch,omitempty"`
+	Pipeline         string            `json:"pipeline"`
+	Preset           string            `json:"preset"`
+	Harness          string            `json:"harness,omitempty"`
+	Model            string            `json:"model,omitempty"`
+	RunsOn           []string          `json:"runs_on,omitempty"`
+	Vars             map[string]string `json:"vars,omitempty"`
+	Source           string            `json:"source"`
+	SourceURL        string            `json:"source_url,omitempty"`
+	State            string            `json:"state"`
+	Gate             *tickets.Gate     `json:"gate,omitempty"`
+	ParentID         string            `json:"parent_id,omitempty"`
+	DependsOn        string            `json:"depends_on,omitempty"`
+	Dependency       *mcpDependency    `json:"dependency,omitempty"`
+	WaitingFor       []string          `json:"waiting_for,omitempty"`
+	WaitingForLabels []string          `json:"waiting_for_labels,omitempty"`
+	RetryAfter       *time.Time        `json:"retry_after,omitempty"`
+	Children         []childJobView    `json:"children,omitempty"`
+	CurrentStep      string            `json:"current_step,omitempty"`
+	LatestAction     string            `json:"latest_action,omitempty"`
+	Steps            []mcpJobStep      `json:"steps"`
+	PRNumber         int               `json:"pr_number,omitempty"`
+	PRState          string            `json:"pr_state,omitempty"`
+	PRURL            string            `json:"pr_url,omitempty"`
+	MergeGate        *mcpMergeGate     `json:"merge_gate,omitempty"`
+	LatestRunID      string            `json:"latest_run_id,omitempty"`
+	Summary          string            `json:"summary,omitempty"`
+	LatestMessage    string            `json:"latest_message,omitempty"`
+	Tokens           int64             `json:"tokens"`
+	CostUSD          *float64          `json:"cost_usd"`
+	CreatedBy        string            `json:"created_by"`
+	CreatedAt        time.Time         `json:"created_at"`
+	UpdatedAt        time.Time         `json:"updated_at"`
 }
 
 type mcpRunJobResult struct {
@@ -728,6 +746,10 @@ func (s *Server) mcpListJobs(ctx context.Context, raw []byte) (any, error) {
 	}
 
 	jobs := make([]mcpJobSummary, 0, len(matched))
+	// The fleet is loaded at most once per list, and only when some matched job
+	// has a queued run, so listing jobs none of which are waiting costs no query.
+	var online []tickets.Runner
+	fleetLoaded := false
 	for _, ticket := range matched {
 		runs, err := s.store.Runs(ctx, ticket.ID)
 		if err != nil {
@@ -740,7 +762,8 @@ func (s *Server) mcpListJobs(ctx context.Context, raw []byte) (any, error) {
 				return nil, err
 			}
 		}
-		jobs = append(jobs, mcpJobSummary{
+		loaded := s.factoryForTicket(ticket)
+		summary := mcpJobSummary{
 			ID:          ticket.ID,
 			Title:       ticket.Title,
 			Repo:        ticket.Repo,
@@ -756,6 +779,7 @@ func (s *Server) mcpListJobs(ctx context.Context, raw []byte) (any, error) {
 			Gate:        ticket.Gate,
 			ParentID:    ticket.ParentTicketID,
 			DependsOn:   ticket.DependsOn,
+			Dependency:  s.mcpDependencyFor(ctx, ticket),
 			RetryAfter:  ticket.RetryAfter,
 			CurrentStep: currentStep,
 			PRNumber:    ticket.PRNumber,
@@ -765,7 +789,19 @@ func (s *Server) mcpListJobs(ctx context.Context, raw []byte) (any, error) {
 			CreatedBy:   ticket.CreatedBy,
 			CreatedAt:   ticket.CreatedAt,
 			UpdatedAt:   ticket.UpdatedAt,
-		})
+		}
+		if len(runs) > 0 && runs[len(runs)-1].Status == tickets.RunQueued {
+			if !fleetLoaded {
+				runners, _, err := s.store.Fleet(ctx)
+				if err != nil {
+					return nil, err
+				}
+				online = s.onlineRunners(runners)
+				fleetLoaded = true
+			}
+			summary.WaitingFor, summary.WaitingForLabels = waitingForFrom(loaded, online, ticket.Agent, ticket.Harness, ticket.Model, ticket.RunsOn)
+		}
+		jobs = append(jobs, summary)
 	}
 	return map[string]any{
 		"jobs":     jobs,
@@ -1091,6 +1127,23 @@ func (s *Server) mcpGetStats(ctx context.Context, raw []byte) (any, error) {
 	return s.store.Stats(ctx, days, strings.TrimSpace(args.Repo))
 }
 
+// mcpDependencyFor names the job a job waits for, mirroring the job-detail API:
+// landed is the engine's own answer, the one Assign uses, so MCP can never call
+// a job unblocked while the engine still refuses to claim it, and the title,
+// state and pull request state come from the dependency's record when it exists.
+func (s *Server) mcpDependencyFor(ctx context.Context, ticket tickets.Ticket) *mcpDependency {
+	if ticket.DependsOn == "" {
+		return nil
+	}
+	dependency := mcpDependency{ID: ticket.DependsOn, Landed: s.engine.DependencyLanded(ctx, ticket)}
+	if dep, err := s.store.Ticket(ctx, ticket.DependsOn); err == nil {
+		dependency.Title = dep.Title
+		dependency.State = dep.State
+		dependency.PRState = dep.PRState
+	}
+	return &dependency
+}
+
 func (s *Server) mcpJobDetail(ctx context.Context, ticket tickets.Ticket) (mcpJobDetail, error) {
 	runs, err := s.store.Runs(ctx, ticket.ID)
 	if err != nil {
@@ -1105,6 +1158,7 @@ func (s *Server) mcpJobDetail(ctx context.Context, ticket tickets.Ticket) (mcpJo
 		return mcpJobDetail{}, err
 	}
 	state := mcpJobState(ticket, runs)
+	loaded := s.factoryForTicket(ticket)
 	detail := mcpJobDetail{
 		ID:            ticket.ID,
 		Title:         ticket.Title,
@@ -1114,7 +1168,7 @@ func (s *Server) mcpJobDetail(ctx context.Context, ticket tickets.Ticket) (mcpJo
 		Preset:        ticket.Agent,
 		Harness:       ticket.Harness,
 		Model:         ticket.Model,
-		RunsOn:        effectiveRunsOnFrom(s.factoryForTicket(ticket), ticket),
+		RunsOn:        effectiveRunsOnFrom(loaded, ticket),
 		Vars:          maps.Clone(ticket.Vars),
 		Source:        ticket.Origin,
 		SourceURL:     ticket.SourceURL,
@@ -1122,6 +1176,7 @@ func (s *Server) mcpJobDetail(ctx context.Context, ticket tickets.Ticket) (mcpJo
 		Gate:          ticket.Gate,
 		ParentID:      ticket.ParentTicketID,
 		DependsOn:     ticket.DependsOn,
+		Dependency:    s.mcpDependencyFor(ctx, ticket),
 		RetryAfter:    ticket.RetryAfter,
 		Children:      children,
 		PRNumber:      ticket.PRNumber,
@@ -1173,6 +1228,16 @@ func (s *Server) mcpJobDetail(ctx context.Context, ticket tickets.Ticket) (mcpJo
 		}
 	}
 	detail.Steps = buildMCPSteps(s.presetStepsForTicket(ticket), latestRun, startedSteps)
+	if len(runs) > 0 && runs[len(runs)-1].Status == tickets.RunQueued {
+		// A job can wait for its dependency and for a runner at the same time, so
+		// the runner wait sits beside the dependency, reported only while its
+		// newest run is still queued, as the job-detail API does.
+		runners, _, err := s.store.Fleet(ctx)
+		if err != nil {
+			return mcpJobDetail{}, err
+		}
+		detail.WaitingFor, detail.WaitingForLabels = waitingForFrom(loaded, s.onlineRunners(runners), ticket.Agent, ticket.Harness, ticket.Model, ticket.RunsOn)
+	}
 	return detail, nil
 }
 
