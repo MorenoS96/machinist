@@ -51,17 +51,35 @@ MCP   get_job
   loop skipped because an earlier step failed reports its children as `skipped`, not `pending`.
 - **One change, every MCP job payload.** `run_job`, `get_job`, `cancel_job`, `approve_job`,
   `deny_job` and `rerun_job` all return `mcpJobDetail`, so all of them gain the shape for free.
-  `list_jobs` has no `steps` field at all and stays untouched. Nested loops work because
-  `stepView.Loop.Steps` are themselves `stepView`s with their own `Loop`.
+  `list_jobs` has no `steps` field at all and stays untouched. The block is only ever one level
+  deep: the factory parser rejects nested loops (`internal/factory/factory.go:1069`), so a loop
+  child can never itself be a loop.
 - **No frontend rebuild.** The web job page already renders loops; the tracked
   `internal/controlplane/web/dist` bundle is untouched, so CI's "bundle is current" check is
   unaffected.
+
+## Out of scope
+
+- **`list_jobs`.** Its payload (`mcpJobSummary`) has no `steps` field at all, so there is nothing
+  there to carry a loop block.
+- **The new-job web form.** It does not send `runs_on` or `depends_on` at all (no such field in
+  `internal/controlplane/web/src/new-job.js`), so jobs created from the UI cannot express them.
+  That is a separate parity gap, not loop-shape work.
+- **The undocumented `pull_request:` pipeline key** (`internal/factory/factory.go:959`) — not
+  mentioned in `docs/factory.md`; documenting it is a different ticket.
+- **The factory's 1 MiB per-file cap** (`maxFileBytes`, `internal/factory/factory.go:27`, enforced
+  at `factory.go:1837`) — undocumented; out of scope here.
+- **`github_cache` generation and expiry tests.** `internal/controlplane/github_cache.go` is only
+  covered by a cache-hit test (`TestGitHubSemBypassedOnCacheHitAndRespectsContext` in
+  `hardening_test.go`); writing those tests is unrelated to this shape.
 
 ## Resolved (auto)
 
 - Should a loop entry whose iterations already ran carry its planned children? **No** — the
   executed path entries replace the loop entry, and re-listing would duplicate them
-  (`docs/mcp.md` "Steps of a loop appear by their step path … one per executed iteration").
+  (`docs/mcp.md`: "once an iteration runs the loop entry is replaced by its executed children,
+  named by step path `loopName#i:childName`, one per executed iteration, and there is no `loop`
+  key").
 - Include `break_when` / `on_exhaust`? **No** — the HTTP *job* view does not carry them; only the
   pipeline source view does.
 - State of planned children when the loop step is skipped? **Same as the loop entry** (`skipped`),
