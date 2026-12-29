@@ -1,6 +1,6 @@
 # Design: job dependencies
 
-Status: in progress · Author: (agent) · Ticket: job-dependency-parity · Slices: 1 of 3
+Status: implemented · Author: (agent) · Ticket: job-dependency-parity · Slices: 3 of 3
 
 ## Problem
 
@@ -87,5 +87,5 @@ tested with the UI.
 
 `internal/engine/engine.go` (the exported rule), `internal/engine/depends_test.go`,
 `internal/controlplane/tickets_http.go`, `internal/controlplane/tickets_http_test.go`,
-`docs/run-api.md`. Slices 2 and 3 add `internal/controlplane/mcp_http.go`, `docs/mcp.md`
-and `internal/controlplane/web/src/`.
+`docs/run-api.md` (slice 1). Slice 2 adds `internal/controlplane/mcp_http.go` and `docs/mcp.md`;
+slice 3 adds `internal/controlplane/web/src/`.
