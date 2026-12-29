@@ -27,9 +27,9 @@ One exported rule answers "has this job's dependency landed?" and every surface 
   claim it.
 - `GET /api/v1/tickets/{id}` returns a `dependency` object whenever the job has
   `depends_on`, describing *what* it waits for and *whether* it has landed.
-- Later slices give MCP `depends_on` in `run_job`, `get_job` and `list_jobs`, and give the
-  web job page a status sentence and a link to the dependency instead of "waiting for a
-  runner".
+- MCP's `run_job`, `get_job` and `list_jobs` report the same `dependency`, `waiting_for` and
+  `waiting_for_labels` keys beside `depends_on`, and the web job page shows a status sentence
+  and a "Depends on" link instead of "waiting for a runner".
 
 ## The rule
 
