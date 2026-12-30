@@ -41,6 +41,11 @@ function normalizedKeyFields(body) {
       if (trimmed) normalized[name] = trimmed;
       continue;
     }
+    if (name === "runs_on") {
+      const labels = normalizeLabels(value);
+      if (labels.length > 0) normalized[name] = labels;
+      continue;
+    }
     normalized[name] = value;
   }
   return normalized;
@@ -53,6 +58,19 @@ export function keyFor(last, body, make = newJobKey) {
   const fields = JSON.stringify(normalizedKeyFields(body));
   if (last && last.fields === fields) return last;
   return { key: make(), fields };
+}
+
+// normalizeLabels reads runner labels the way the server does (config.NormalizeLabels):
+// trim, lowercase, drop empties, dedupe, sort. Accepts an array or a comma-separated string.
+function normalizeLabels(value) {
+  const items = Array.isArray(value) ? value : String(value ?? "").split(",");
+  const labels = new Set(items.map(item => String(item ?? "").trim().toLowerCase()).filter(Boolean));
+  return [...labels].sort((a, b) => a.localeCompare(b));
+}
+
+// runnerLabels are the labels the given runners advertise, without repeats.
+export function runnerLabels(runners = []) {
+  return normalizeLabels((runners || []).flatMap(runner => runner?.labels || []));
 }
 
 // pipelineInputs returns a pipeline's declared inputs in alphabetical order.
@@ -84,7 +102,7 @@ export function initialInputValues(pipeline, saved = null) {
 }
 
 // runRequest is the body of POST /machinist/run for what the form holds.
-export function runRequest({ key, pipeline, preset, repo, baseBranch = "", base_branch = "", prompt, inputs, pipelineInputs: declared, presetInputs: legacyDeclared, harness = "", model = "" }) {
+export function runRequest({ key, pipeline, preset, repo, baseBranch = "", base_branch = "", prompt, inputs, pipelineInputs: declared, presetInputs: legacyDeclared, harness = "", model = "", runsOn }) {
   const selectedPipeline = pipeline ?? preset;
   const declaredInputs = declared ?? legacyDeclared;
   const vars = { repo };
@@ -102,9 +120,11 @@ export function runRequest({ key, pipeline, preset, repo, baseBranch = "", base_
   const trimmedBaseBranch = String(baseBranch || base_branch || "").trim();
   const trimmedHarness = String(harness ?? "").trim();
   const trimmedModel = String(model ?? "").trim();
+  const labels = normalizeLabels(runsOn);
   if (trimmedBaseBranch) body.base_branch = trimmedBaseBranch;
   if (trimmedHarness) body.harness = trimmedHarness;
   if (trimmedModel) body.model = trimmedModel;
+  if (labels.length > 0) body.runs_on = labels;
   return body;
 }
 

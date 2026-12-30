@@ -74,7 +74,7 @@ control_plane: http://10.0.0.5:7331
 labels: [macos, arm64, xcode-16]
 ```
 
-A pipeline (via `runs_on:` in `factory/pipelines/*.yaml`, or legacy `factory/presets/*.yaml`) or a job/automation request (via `runs_on` in the API or automation front matter) can require one or more labels. A runner claims a job only when it advertises **every** label in the job's `runs_on` list. Jobs with no `runs_on` match any runner. A bot on the [MCP endpoint](mcp.md) sets the same field: `run_job` takes a `runs_on` array of labels, which overrides an automation's own labels for that run and is inherited from the automation or the pipeline when omitted or empty.
+A pipeline (via `runs_on:` in `factory/pipelines/*.yaml`, or legacy `factory/presets/*.yaml`) or a job/automation request (via `runs_on` in the [run API](run-api.md) or automation front matter) can require one or more labels. A runner claims a job only when it advertises **every** label in the job's `runs_on` list. Jobs with no `runs_on` match any runner. The web app shows a job's labels on its page under **Runs on**, and its **New job** form can set a job's `runs_on` via the **Runner labels** field — leaving it empty means the job inherits the pipeline's `runs_on`. A bot on the [MCP endpoint](mcp.md) sets the same field: `run_job` takes a `runs_on` array of labels, which overrides an automation's own labels for that run and is inherited from the automation or the pipeline when omitted or empty.
 
 The Runners page shows each runner's harnesses and label pills. When no online runner can run a pipeline,
 the Settings overview says which harness or label is missing. Queued jobs that wait for one are
