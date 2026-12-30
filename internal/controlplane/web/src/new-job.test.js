@@ -3,7 +3,7 @@ import test from "node:test";
 import React, { act } from "react";
 import { JSDOM } from "jsdom";
 import { createServer } from "vite";
-import { canStart, harnessOptionLabel, hasOnlineRunner, initialInputValues, initialPipeline, keyFor, modelPlaceholder, newJobKey, pipelineInputs, runRequest, runnerLabels, supportedHarnesses, titleOf } from "./new-job.js";
+import { canStart, dependencyOptions, harnessOptionLabel, hasOnlineRunner, initialInputValues, initialPipeline, keyFor, modelPlaceholder, newJobKey, pipelineInputs, runRequest, runnerLabels, supportedHarnesses, titleOf } from "./new-job.js";
 
 test("a new job is a run API request with a key of its own", () => {
   assert.equal(newJobKey(() => "abc"), "ui-abc");
@@ -136,6 +136,61 @@ test("runnerLabels lists the labels runners advertise, normalised, sorted and un
   assert.deepEqual(runnerLabels([{ labels: ["macos", "GPU"] }, { labels: ["gpu"] }, { name: "plain" }, null, { labels: [""] }]), ["gpu", "macos"]);
   assert.deepEqual(runnerLabels([]), []);
   assert.deepEqual(runnerLabels(), []);
+});
+
+test("depends_on reaches the request only when it names a job", () => {
+  const base = { key: "ui-9", pipeline: "coding", repo: "owner/repo", prompt: "Fix it" };
+  assert.deepEqual(
+    runRequest({ ...base, dependsOn: "  t_alpha  " }),
+    { key: "ui-9", pipeline: "coding", vars: { repo: "owner/repo" }, prompt: "Fix it", depends_on: "t_alpha" },
+  );
+  assert.deepEqual(
+    runRequest({ ...base, dependsOn: "ui-7f2c" }),
+    { key: "ui-9", pipeline: "coding", vars: { repo: "owner/repo" }, prompt: "Fix it", depends_on: "ui-7f2c" },
+  );
+  assert.ok(!("depends_on" in runRequest(base)), "no dependency sends no depends_on");
+  for (const empty of ["", "   ", null, undefined]) {
+    assert.ok(!("depends_on" in runRequest({ ...base, dependsOn: empty })), `dependency ${JSON.stringify(empty)} must not appear in the body`);
+  }
+});
+
+test("depends_on is part of the idempotency key", () => {
+  let count = 0;
+  const make = () => `ui-${++count}`;
+  const base = { repo: "owner/repo", prompt: "Fix it" };
+  const unlabelled = keyFor(null, base, make);
+  assert.equal(unlabelled.key, "ui-1");
+  assert.equal(keyFor(unlabelled, { ...base, depends_on: "" }, make), unlabelled, "an empty dependency is the same as none");
+  assert.equal(keyFor(unlabelled, { ...base, depends_on: "   " }, make), unlabelled, "whitespace is the same as none");
+  const withDependency = keyFor(unlabelled, { ...base, depends_on: "t_alpha" }, make);
+  assert.equal(withDependency.key, "ui-2");
+  assert.equal(keyFor(withDependency, { ...base, depends_on: " t_alpha " }, make), withDependency, "trimming does not change the dependency");
+  assert.equal(keyFor(withDependency, { ...base, depends_on: "t_beta" }, make).key, "ui-3", "a different dependency is a new key");
+  assert.equal(keyFor(withDependency, { ...base, depends_on: "" }, make).key, "ui-4", "dropping the dependency is a new key");
+});
+
+test("dependencyOptions lists only the jobs a new job can still wait for", () => {
+  const jobs = [
+    { id: "t_running", title: "Build the picker", state: "running" },
+    { id: "t_open_pr", title: "Fix the banner", state: "done", pr_state: "open" },
+    { id: "t_merged", title: "Already landed", state: "done", pr_state: "merged" },
+    { id: "t_closed", title: "Closed for good", state: "done", pr_state: "closed" },
+    { id: "t_landed", title: "No pr state yet", state: "done" },
+    { id: "t_queued", title: "Queued job", state: "queued" },
+    { id: "t_waiting", state: "waiting" },
+    { id: "t_failed", title: "A failed job", state: "failed" },
+    { id: "t_cancelled", title: "A cancelled job", state: "cancelled" },
+    { title: "An id-less row", state: "queued" },
+    null,
+  ];
+  assert.deepEqual(dependencyOptions(jobs), [
+    { id: "t_running", label: "Build the picker · Running" },
+    { id: "t_open_pr", label: "Fix the banner · Done" },
+    { id: "t_queued", label: "Queued job · Queued" },
+    { id: "t_waiting", label: "t_waiting · Waiting" },
+  ]);
+  assert.deepEqual(dependencyOptions([]), []);
+  assert.deepEqual(dependencyOptions(), []);
 });
 
 test("harness labels show online status and model placeholders match the selected harness", () => {
@@ -446,6 +501,142 @@ test("NewJobPage shows a Runner labels field, lists the labels runners advertise
   await eventually(() => assert.equal(posted.length, 1));
   assert.deepEqual(posted[0].runs_on, ["gpu"]);
   assert.equal(document.querySelector("#new-job-runner-labels").disabled, true, "the labels field is disabled while the job is starting");
+});
+
+test("NewJobPage shows a Depends on picker of in-flight jobs and sends the chosen depends_on", { timeout: 30000 }, async context => {
+  const { cleanup } = setupDOM();
+  const posted = [];
+  const reply = (status, body) => ({ ok: status < 400, status, json: async () => body });
+  globalThis.fetch = async (url, options = {}) => {
+    if (url === "/api/v1/pipelines") return reply(200, { default: "coding", pipelines: [{ name: "coding", description: "Implement.", steps: [] }] });
+    if (url === "/api/v1/repositories") return reply(200, { repositories: ["owner/repo"] });
+    if (url === "/api/v1/runners") return reply(200, { runners: [{ name: "box", last_contact: new Date().toISOString(), harnesses: ["pi"] }] });
+    if (url === "/machinist/jobs") return reply(200, {
+      jobs: [
+        { id: "t_running", title: "Build the picker", state: "running" },
+        { id: "t_open_pr", title: "Fix the banner", state: "done", pr_state: "open" },
+        { id: "t_merged", title: "Already landed", state: "done", pr_state: "merged" },
+        { id: "t_failed", title: "A failed job", state: "failed" },
+        { id: "t_waiting", state: "waiting" },
+        { id: "t_queued", title: "Queued job", state: "queued" },
+      ],
+    });
+    if (url === "/machinist/run" && options.method === "POST") {
+      posted.push(JSON.parse(options.body));
+      return reply(201, { id: "t_new", state: "queued" });
+    }
+    throw new Error(`unexpected ${url}`);
+  };
+  const server = await createServer({ server: { middlewareMode: true, hmr: false }, appType: "custom", logLevel: "silent" });
+  const { createRoot } = await import("react-dom/client");
+  const root = createRoot(document.getElementById("root"));
+  context.after(async () => {
+    await act(async () => root.unmount());
+    await server.close();
+    cleanup();
+  });
+  const { NewJobPage } = await server.ssrLoadModule("/src/new-job-page.jsx");
+  await act(async () => root.render(React.createElement(NewJobPage, { onSignedOut: () => {} })));
+  await eventually(() => assert.ok(document.querySelector("#new-job-depends-on")));
+
+  const picker = document.querySelector("#new-job-depends-on");
+  const label = document.querySelector('label[for="new-job-depends-on"]');
+  assert.match(label.textContent, /Depends on/);
+  assert.ok(label.querySelector(".field-optional"), "the dependency field is marked optional");
+  const pickerOptions = [...picker.querySelectorAll("option")];
+  assert.deepEqual(pickerOptions.map(option => option.value), ["", "t_running", "t_open_pr", "t_waiting", "t_queued"], "finished jobs are not offered");
+  assert.equal(pickerOptions[0].textContent, "No dependency");
+  assert.equal(pickerOptions[0].value, "");
+  assert.deepEqual(pickerOptions.slice(1).map(option => option.textContent), [
+    "Build the picker · Running",
+    "Fix the banner · Done",
+    "t_waiting · Waiting",
+    "Queued job · Queued",
+  ]);
+  assert.match(picker.closest("div").querySelector(".field-hint").textContent, /queued until[\s\S]*merged/);
+  assert.equal(picker.disabled, false, "the picker is editable before submitting");
+
+  // The picker sits between the Runner labels field and the harness/model row.
+  const order = [...document.querySelector("form.new-job").querySelectorAll("input, select")].map(element => element.id);
+  assert.ok(order.indexOf("new-job-runner-labels") < order.indexOf("new-job-depends-on"));
+  assert.ok(order.indexOf("new-job-depends-on") < order.indexOf("new-job-harness"));
+
+  await type("#new-job-prompt", "Follow the picker");
+  await choose("#new-job-depends-on", "t_running");
+  await act(async () => document.querySelector('form button[type="submit"]').click());
+  await eventually(() => assert.equal(posted.length, 1));
+  assert.equal(posted[0].depends_on, "t_running");
+  assert.equal(document.querySelector("#new-job-depends-on").disabled, true, "the picker is disabled while the job is starting");
+});
+
+test("NewJobPage sends no depends_on for No dependency, submits on Ctrl/⌘+Enter, and shows a rejected dependency in the error banner", { timeout: 30000 }, async context => {
+  const { dom, cleanup } = setupDOM();
+  const posted = [];
+  const reply = (status, body) => ({ ok: status < 400, status, json: async () => body });
+  globalThis.fetch = async (url, options = {}) => {
+    if (url === "/api/v1/pipelines") return reply(200, { default: "coding", pipelines: [{ name: "coding", description: "Implement.", steps: [] }] });
+    if (url === "/api/v1/repositories") return reply(200, { repositories: ["owner/repo"] });
+    if (url === "/api/v1/runners") return reply(200, { runners: [] });
+    if (url === "/machinist/jobs") return reply(200, { jobs: [{ id: "t_stale", title: "Just merged", state: "done", pr_state: "open" }] });
+    if (url === "/machinist/run" && options.method === "POST") {
+      const body = JSON.parse(options.body);
+      posted.push(body);
+      if (body.depends_on === "t_stale") return reply(400, { error: 'depends_on "t_stale" does not name a job' });
+      return reply(201, { id: "t_new2", state: "queued" });
+    }
+    throw new Error(`unexpected ${url}`);
+  };
+  const server = await createServer({ server: { middlewareMode: true, hmr: false }, appType: "custom", logLevel: "silent" });
+  const { createRoot } = await import("react-dom/client");
+  const root = createRoot(document.getElementById("root"));
+  context.after(async () => {
+    await act(async () => root.unmount());
+    await server.close();
+    cleanup();
+  });
+  const { NewJobPage } = await server.ssrLoadModule("/src/new-job-page.jsx");
+  await act(async () => root.render(React.createElement(NewJobPage, { onSignedOut: () => {} })));
+  await eventually(() => assert.ok(document.querySelector("#new-job-depends-on")));
+
+  await type("#new-job-prompt", "Sequence this job");
+  await choose("#new-job-depends-on", "t_stale");
+  await act(async () => document.querySelector("#new-job-depends-on").dispatchEvent(new dom.window.KeyboardEvent("keydown", { key: "Enter", ctrlKey: true, bubbles: true })));
+  await eventually(() => assert.equal(posted.length, 1));
+  assert.equal(posted[0].depends_on, "t_stale");
+  await eventually(() => assert.match(document.querySelector(".page-error").textContent, /does not name a job/));
+
+  // "No dependency" sends no depends_on at all.
+  await choose("#new-job-depends-on", "");
+  await act(async () => document.querySelector('form button[type="submit"]').click());
+  await eventually(() => assert.equal(posted.length, 2));
+  assert.ok(!("depends_on" in posted[1]), "the default choice sends no depends_on");
+});
+
+test("NewJobPage keeps the Depends on picker usable when /machinist/jobs fails", { timeout: 30000 }, async context => {
+  const { cleanup } = setupDOM();
+  const reply = (status, body) => ({ ok: status < 400, status, json: async () => body });
+  globalThis.fetch = async url => {
+    if (url === "/api/v1/pipelines") return reply(200, { default: "coding", pipelines: [{ name: "coding", description: "Implement.", steps: [] }] });
+    if (url === "/api/v1/repositories") return reply(200, { repositories: ["owner/repo"] });
+    if (url === "/api/v1/runners") return reply(200, { runners: [] });
+    if (url === "/machinist/jobs") return reply(500, { error: "jobs unavailable" });
+    throw new Error(`unexpected ${url}`);
+  };
+  const server = await createServer({ server: { middlewareMode: true, hmr: false }, appType: "custom", logLevel: "silent" });
+  const { createRoot } = await import("react-dom/client");
+  const root = createRoot(document.getElementById("root"));
+  context.after(async () => {
+    await act(async () => root.unmount());
+    await server.close();
+    cleanup();
+  });
+  const { NewJobPage } = await server.ssrLoadModule("/src/new-job-page.jsx");
+  await act(async () => root.render(React.createElement(NewJobPage, { onSignedOut: () => {} })));
+  await eventually(() => assert.ok(document.querySelector("form.new-job")));
+  const picker = document.querySelector("#new-job-depends-on");
+  assert.ok(picker, "the picker still renders when the job list is unreachable");
+  assert.deepEqual([...picker.querySelectorAll("option")].map(option => option.textContent), ["No dependency"]);
+  assert.equal(picker.disabled, false);
 });
 
 test("copying a job prefills its runner labels, an empty field sends none, and a rejected label shows in the error banner", { timeout: 30000 }, async context => {
