@@ -155,7 +155,7 @@ test("sign in, find a job, then read what its steps printed", { timeout: 30000 }
   await choose("#new-job-pipeline", "spec");
   assert.equal(document.querySelector("#new-job-pipeline-about p").textContent, "Write a spec.");
   await type("#new-job-prompt", "  Write a spec for dark mode\n\nCover the settings page.  ");
-  assert.match(document.querySelector(".field-hint").textContent, /Write a spec for dark mode/);
+  assert.match(document.querySelector(".new-job-prompt + .field-hint").textContent, /Write a spec for dark mode/);
   await act(async () => start().click());
   await eventually(() => assert.equal(document.querySelector("h1").textContent, "Center the toasts"));
   assert.equal(started.length, 1);

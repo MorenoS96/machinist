@@ -5,7 +5,7 @@ import { ErrorBanner } from "@/components/ui/error-banner";
 import { Select } from "@/components/ui/select";
 import { api, SignedOutError } from "./api.js";
 import { onlineHarnessSet } from "./automations.js";
-import { canStart, harnessOptionLabel, hasOnlineRunner, initialInputValues, initialPipeline, keyFor, modelPlaceholder, pipelineInputs, runRequest, supportedHarnesses, titleOf } from "./new-job.js";
+import { canStart, harnessOptionLabel, hasOnlineRunner, initialInputValues, initialPipeline, keyFor, modelPlaceholder, pipelineInputs, runRequest, runnerLabels, supportedHarnesses, titleOf } from "./new-job.js";
 import { jobHref } from "./routes.js";
 import { AgentBadges } from "./agent-badge.jsx";
 import { HarnessMark } from "./harness-mark.jsx";
@@ -86,6 +86,7 @@ export function NewJobPage({ role = "admin", copyFrom = "", onSignedOut }) {
   const [inputs, setInputs] = useState({});
   const [harness, setHarness] = useState("");
   const [model, setModel] = useState("");
+  const [runsOn, setRunsOn] = useState("");
   const [prompt, setPrompt] = useState("");
   const [loadError, setLoadError] = useState("");
   const [retrying, setRetrying] = useState(false);
@@ -137,6 +138,7 @@ export function NewJobPage({ role = "admin", copyFrom = "", onSignedOut }) {
         setBaseBranch(ticket.base_branch || "");
         setHarness(ticket.harness || "");
         setModel(ticket.model || "");
+        setRunsOn(Array.isArray(ticket.runs_on) ? ticket.runs_on.join(", ") : "");
         const request = (copy.entries || []).find(entry => entry.kind === "request");
         if (request?.body) setPrompt(request.body);
       }
@@ -165,6 +167,7 @@ export function NewJobPage({ role = "admin", copyFrom = "", onSignedOut }) {
   const chosen = options?.pipelines.find(item => item.name === pipeline);
   const declaredInputs = pipelineInputs(chosen);
   const onlineHarnesses = onlineHarnessSet(options?.runners);
+  const availableLabels = runnerLabels(options?.runners);
 
   function changePipeline(next) {
     setPipeline(next);
@@ -187,11 +190,12 @@ export function NewJobPage({ role = "admin", copyFrom = "", onSignedOut }) {
     if (baseBranch.trim()) fields.base_branch = baseBranch.trim();
     if (harness.trim()) fields.harness = harness.trim();
     if (model.trim()) fields.model = model.trim();
+    fields.runs_on = runsOn;
     lastKey.current = keyFor(lastKey.current, fields);
     try {
       const job = await api("/machinist/run", {
         method: "POST",
-        body: runRequest({ key: lastKey.current.key, pipeline, repo, baseBranch, prompt, inputs, pipelineInputs: declaredInputs, harness, model }),
+        body: runRequest({ key: lastKey.current.key, pipeline, repo, baseBranch, prompt, inputs, pipelineInputs: declaredInputs, harness, model, runsOn }),
       });
       if (mounted.current) window.location.hash = jobHref(job.id);
     } catch (failure) {
@@ -272,6 +276,22 @@ export function NewJobPage({ role = "admin", copyFrom = "", onSignedOut }) {
           </div>)}
         </div>
       </fieldset>}
+      <div>
+        <label className="field-label" htmlFor="new-job-runner-labels">Runner labels <span className="field-optional">(optional)</span></label>
+        <input
+          id="new-job-runner-labels"
+          className="field-control"
+          value={runsOn}
+          onChange={event => setRunsOn(event.target.value)}
+          onKeyDown={submitOnShortcut}
+          placeholder="e.g. gpu, macos"
+          disabled={pending}
+        />
+        <p className="field-hint">Only runners that advertise these labels can take the job.</p>
+        {availableLabels.length > 0 && <div className="runner-labels" aria-label="Labels advertised by runners">
+          {availableLabels.map(label => <span key={label} className="runner-label">{label}</span>)}
+        </div>}
+      </div>
       <div className="new-job-fields-row">
         <div>
           <label className="field-label" htmlFor="new-job-harness">Harness <span className="field-optional">(optional)</span></label>

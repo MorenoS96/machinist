@@ -3,7 +3,7 @@ import test from "node:test";
 import React, { act } from "react";
 import { JSDOM } from "jsdom";
 import { createServer } from "vite";
-import { canStart, harnessOptionLabel, hasOnlineRunner, initialInputValues, initialPipeline, keyFor, modelPlaceholder, newJobKey, pipelineInputs, runRequest, supportedHarnesses, titleOf } from "./new-job.js";
+import { canStart, harnessOptionLabel, hasOnlineRunner, initialInputValues, initialPipeline, keyFor, modelPlaceholder, newJobKey, pipelineInputs, runRequest, runnerLabels, supportedHarnesses, titleOf } from "./new-job.js";
 
 test("a new job is a run API request with a key of its own", () => {
   assert.equal(newJobKey(() => "abc"), "ui-abc");
@@ -100,6 +100,42 @@ test("pipelineInputs, initialInputValues, canStart and runRequest handle declare
     runRequest({ key: "ui-1", pipeline: "deploy", repo: "owner/repo", prompt: "Deploy", inputs: { environment: "staging", notes: "", region: "eu-west-1" }, pipelineInputs: declared }),
     { key: "ui-1", pipeline: "deploy", vars: { repo: "owner/repo", environment: "staging", notes: "", region: "eu-west-1" }, prompt: "Deploy" },
   );
+});
+
+test("runner labels reach the request only when at least one survives normalisation", () => {
+  const base = { key: "ui-8", pipeline: "coding", repo: "owner/repo", prompt: "Fix it" };
+  assert.deepEqual(
+    runRequest({ ...base, runsOn: ["GPU", " gpu ", ""] }),
+    { key: "ui-8", pipeline: "coding", vars: { repo: "owner/repo" }, prompt: "Fix it", runs_on: ["gpu"] },
+  );
+  assert.deepEqual(
+    runRequest({ ...base, runsOn: "macos, GPU" }),
+    { key: "ui-8", pipeline: "coding", vars: { repo: "owner/repo" }, prompt: "Fix it", runs_on: ["gpu", "macos"] },
+  );
+  assert.deepEqual(runRequest({ ...base, runsOn: ["gpu", "gpu"] }).runs_on, ["gpu"]);
+  for (const empty of [[], "", "  ,  ", ["", "   "], null, undefined]) {
+    assert.ok(!("runs_on" in runRequest({ ...base, runsOn: empty })), `labels ${JSON.stringify(empty)} must not appear in the body`);
+  }
+});
+
+test("runner labels are part of the idempotency key", () => {
+  let count = 0;
+  const make = () => `ui-${++count}`;
+  const base = { repo: "owner/repo", prompt: "Fix it" };
+  const unlabelled = keyFor(null, base, make);
+  assert.equal(unlabelled.key, "ui-1");
+  const labelled = keyFor(unlabelled, { ...base, runs_on: ["GPU", "gpu ", ""] }, make);
+  assert.equal(labelled.key, "ui-2");
+  assert.equal(keyFor(labelled, { ...base, runs_on: ["gpu"] }, make), labelled);
+  assert.equal(keyFor(labelled, { ...base, runs_on: "gpu" }, make), labelled);
+  assert.equal(keyFor(labelled, { ...base, runs_on: ["macos"] }, make).key, "ui-3");
+  assert.equal(keyFor(labelled, { ...base, runs_on: "" }, make).key, "ui-4");
+});
+
+test("runnerLabels lists the labels runners advertise, normalised, sorted and unique", () => {
+  assert.deepEqual(runnerLabels([{ labels: ["macos", "GPU"] }, { labels: ["gpu"] }, { name: "plain" }, null, { labels: [""] }]), ["gpu", "macos"]);
+  assert.deepEqual(runnerLabels([]), []);
+  assert.deepEqual(runnerLabels(), []);
 });
 
 test("harness labels show online status and model placeholders match the selected harness", () => {
@@ -356,6 +392,108 @@ test("NewJobPage replaces form with role-aware empty state when 0 repos exist, a
   await act(async () => root.render(React.createElement(NewJobPage, { key: "online-runner", role: "member", onSignedOut: () => {} })));
   await eventually(() => assert.ok(document.querySelector("form.new-job")));
   assert.equal(document.querySelector(".page-warning"), null, "online runner hides 0-runner warning");
+});
+
+test("NewJobPage shows a Runner labels field, lists the labels runners advertise, and sends runs_on", { timeout: 30000 }, async context => {
+  const { cleanup } = setupDOM();
+  const posted = [];
+  const reply = (status, body) => ({ ok: status < 400, status, json: async () => body });
+  globalThis.fetch = async (url, options = {}) => {
+    if (url === "/api/v1/pipelines") return reply(200, { default: "coding", pipelines: [{ name: "coding", description: "Implement.", steps: [] }] });
+    if (url === "/api/v1/repositories") return reply(200, { repositories: ["owner/repo"] });
+    if (url === "/api/v1/runners") return reply(200, {
+      runners: [
+        { name: "gpu-box", last_contact: new Date().toISOString(), harnesses: ["claude"], labels: ["GPU", "linux"] },
+        { name: "plain-box", last_contact: new Date().toISOString(), harnesses: ["pi"] },
+      ],
+      queue: { waiting: 0 },
+    });
+    if (url === "/machinist/run" && options.method === "POST") {
+      posted.push(JSON.parse(options.body));
+      return reply(201, { id: "t_labels", state: "queued" });
+    }
+    throw new Error(`unexpected ${url}`);
+  };
+  const server = await createServer({ server: { middlewareMode: true, hmr: false }, appType: "custom", logLevel: "silent" });
+  const { createRoot } = await import("react-dom/client");
+  const root = createRoot(document.getElementById("root"));
+  context.after(async () => {
+    await act(async () => root.unmount());
+    await server.close();
+    cleanup();
+  });
+  const { NewJobPage } = await server.ssrLoadModule("/src/new-job-page.jsx");
+  await act(async () => root.render(React.createElement(NewJobPage, { onSignedOut: () => {} })));
+  await eventually(() => assert.ok(document.querySelector("#new-job-runner-labels")));
+
+  const labelsInput = document.querySelector("#new-job-runner-labels");
+  assert.equal(labelsInput.placeholder, "e.g. gpu, macos");
+  assert.equal(labelsInput.disabled, false, "the labels field is editable before submitting");
+  const label = document.querySelector('label[for="new-job-runner-labels"]');
+  assert.match(label.textContent, /Runner labels/);
+  assert.ok(label.querySelector(".field-optional"), "the labels field is marked optional");
+  assert.match(labelsInput.closest("div").querySelector(".field-hint").textContent, /advertise/);
+  assert.deepEqual([...document.querySelectorAll(".runner-labels .runner-label")].map(pill => pill.textContent), ["gpu", "linux"]);
+
+  // The field sits between the pipeline/inputs block and the harness/model row.
+  const order = [...document.querySelector("form.new-job").querySelectorAll("input, select")].map(element => element.id);
+  assert.ok(order.indexOf("new-job-pipeline") < order.indexOf("new-job-runner-labels"));
+  assert.ok(order.indexOf("new-job-runner-labels") < order.indexOf("new-job-harness"));
+
+  await type("#new-job-prompt", "Train the model on the GPU box");
+  await type("#new-job-runner-labels", "GPU, gpu , ");
+  await act(async () => document.querySelector('form button[type="submit"]').click());
+  await eventually(() => assert.equal(posted.length, 1));
+  assert.deepEqual(posted[0].runs_on, ["gpu"]);
+  assert.equal(document.querySelector("#new-job-runner-labels").disabled, true, "the labels field is disabled while the job is starting");
+});
+
+test("copying a job prefills its runner labels, an empty field sends none, and a rejected label shows in the error banner", { timeout: 30000 }, async context => {
+  const { dom, cleanup } = setupDOM();
+  const posted = [];
+  const reply = (status, body) => ({ ok: status < 400, status, json: async () => body });
+  globalThis.fetch = async (url, options = {}) => {
+    if (url === "/api/v1/pipelines") return reply(200, { default: "coding", pipelines: [{ name: "coding", description: "Implement.", steps: [] }] });
+    if (url === "/api/v1/repositories") return reply(200, { repositories: ["owner/repo"] });
+    if (url === "/api/v1/runners") return reply(200, { runners: [{ name: "offline-box", last_contact: "2026-01-01T00:00:00Z", harnesses: ["pi"] }] });
+    if (url === "/api/v1/tickets/t_copy") return reply(200, {
+      ticket: { id: "t_copy", pipeline: "coding", repo: "owner/repo", runs_on: ["gpu", "macos"], harness: "claude", model: "opus" },
+      entries: [{ kind: "request", body: "Copy this labelled job" }],
+    });
+    if (url === "/machinist/run" && options.method === "POST") {
+      const body = JSON.parse(options.body);
+      posted.push(body);
+      if ((body.runs_on || []).some(label => !/^[a-z0-9][a-z0-9._-]*$/.test(label))) return reply(400, { error: 'invalid runner label "gpu!"' });
+      return reply(201, { id: "t_copy2", state: "queued" });
+    }
+    throw new Error(`unexpected ${url}`);
+  };
+  const server = await createServer({ server: { middlewareMode: true, hmr: false }, appType: "custom", logLevel: "silent" });
+  const { createRoot } = await import("react-dom/client");
+  const root = createRoot(document.getElementById("root"));
+  context.after(async () => {
+    await act(async () => root.unmount());
+    await server.close();
+    cleanup();
+  });
+  const { NewJobPage } = await server.ssrLoadModule("/src/new-job-page.jsx");
+  await act(async () => root.render(React.createElement(NewJobPage, { copyFrom: "t_copy", onSignedOut: () => {} })));
+  await eventually(() => assert.ok(document.querySelector("#new-job-runner-labels")));
+  assert.equal(document.querySelector("#new-job-runner-labels").value, "gpu, macos", "copying a job prefills its runner labels");
+  assert.equal(document.querySelector(".runner-labels"), null, "runners with no labels advertise nothing");
+
+  // A bad label is rejected by the server and shown in the existing error banner.
+  await type("#new-job-runner-labels", "gpu!");
+  await act(async () => document.querySelector("#new-job-runner-labels").dispatchEvent(new dom.window.KeyboardEvent("keydown", { key: "Enter", ctrlKey: true, bubbles: true })));
+  await eventually(() => assert.equal(posted.length, 1));
+  assert.deepEqual(posted[0].runs_on, ["gpu!"]);
+  await eventually(() => assert.match(document.querySelector(".page-error").textContent, /invalid runner label/));
+
+  // Clearing the field sends no runs_on at all.
+  await type("#new-job-runner-labels", "");
+  await act(async () => document.querySelector('form button[type="submit"]').click());
+  await eventually(() => assert.equal(posted.length, 2));
+  assert.ok(!("runs_on" in posted[1]), "an empty labels field sends no runs_on");
 });
 
 async function type(selector, value) {
