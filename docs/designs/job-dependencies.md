@@ -30,6 +30,8 @@ One exported rule answers "has this job's dependency landed?" and every surface 
 - MCP's `run_job`, `get_job` and `list_jobs` report the same `dependency`, `waiting_for` and
   `waiting_for_labels` keys beside `depends_on`, and the web job page shows a status sentence
   and a "Depends on" link instead of "waiting for a runner".
+- The web **New job** form has a **Depends on** picker, so a person can sequence a job from the
+  browser instead of `curl`.
 
 ## The rule
 
@@ -71,14 +73,21 @@ same case the rule treats as "not blocking".
 The payload carries data, not a sentence. The wording is the frontend's job, where it can be
 tested with the UI.
 
+## The New job form
+
+The form offers a **Depends on (optional)** picker built from `GET /machinist/jobs`: it lists the
+jobs that can still block a new one — `queued`, `running` or `waiting`, plus a `done` job whose
+pull request is still `open` — and sends `depends_on` only when one is chosen. A dependency that
+has already landed is not offered, because waiting for it changes nothing; a machine can still
+name any job through the run API or MCP. "Copy as new" does not carry a dependency over, since a
+dependency is a one-off relationship, not a property of the pipeline.
+
 ## Out of scope
 
 - Changing the wait semantics — failed, cancelled, and unmerged dependencies keep their
   dependents queued.
 - `depends_on` for scheduled automation runs: the schedule's run overrides have no
   dependency field, so automation runs cannot declare one.
-- The web "New job" form: dependencies are declared by machines today, not by a human
-  filling in a form.
 - Dependency badges on board cards: the board payload has no dependency record, and adding
   one would need an extra fetch per card.
 - MCP `runs_on` parity: a separate gap, tracked as its own ticket.
@@ -88,4 +97,6 @@ tested with the UI.
 `internal/engine/engine.go` (the exported rule), `internal/engine/depends_test.go`,
 `internal/controlplane/tickets_http.go`, `internal/controlplane/tickets_http_test.go`,
 `docs/run-api.md` (slice 1). Slice 2 adds `internal/controlplane/mcp_http.go` and `docs/mcp.md`;
-slice 3 adds `internal/controlplane/web/src/`.
+slice 3 adds `internal/controlplane/web/src/`. The form picker lives in
+`internal/controlplane/web/src/new-job.js` (the `dependencyOptions` helper and the `depends_on`
+field of `runRequest`) and `internal/controlplane/web/src/new-job-page.jsx` (the picker markup).

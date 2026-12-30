@@ -23,7 +23,7 @@ curl -sS -X POST "$MACHINIST_URL/machinist/run" \
 | `base_branch` | Optional. Target base branch (for example `develop`, `staging`, or `release/1.2`) to fork `machinist/<job-id>` from and target with the pull request. Omit or leave empty to target the repository's default branch (`origin/HEAD`). Invalid git branch names, leading `-`, `..`, control characters, or whitespace return `400` |
 | `vars` | String key-value map. `vars.repo` is always required and must be a connected repository (in `github.repositories` or added on Settings → Projects). Pass any [pipeline inputs](factory.md#pipeline-inputs) declared by `pipeline` alongside `repo` (missing required inputs, undeclared names, or values over 1024 bytes return `400`) |
 | `runs_on` | Optional. List of runner labels (e.g. `["macos", "arm64"]`) a runner must advertise to claim the job. Overrides the pipeline's `runs_on` when set |
-| `depends_on` | Optional. The job this one waits for: a job ID (`t_...`) or the `key` of another run request. The job stays `queued` until that job is `done` and its pull request merged. An unknown or self reference returns `400` |
+| `depends_on` | Optional. The job this one waits for: a job ID (`t_...`) or the `key` of another run request. The job stays `queued` until that job is `done` and its pull request merged. An unknown or self reference returns `400`. The web app's **New job** form sets the same field with its **Depends on** picker |
 | `prompt` | The work. Its first line is the job's title |
 
 The reply is the job, with `201` when it was created and `200` when the key already had one.
