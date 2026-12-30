@@ -5,7 +5,7 @@ import { ErrorBanner } from "@/components/ui/error-banner";
 import { Select } from "@/components/ui/select";
 import { api, SignedOutError } from "./api.js";
 import { onlineHarnessSet } from "./automations.js";
-import { canStart, harnessOptionLabel, hasOnlineRunner, initialInputValues, initialPipeline, keyFor, modelPlaceholder, pipelineInputs, runRequest, runnerLabels, supportedHarnesses, titleOf } from "./new-job.js";
+import { canStart, dependencyOptions, harnessOptionLabel, hasOnlineRunner, initialInputValues, initialPipeline, keyFor, modelPlaceholder, pipelineInputs, runRequest, runnerLabels, supportedHarnesses, titleOf } from "./new-job.js";
 import { jobHref } from "./routes.js";
 import { AgentBadges } from "./agent-badge.jsx";
 import { HarnessMark } from "./harness-mark.jsx";
@@ -87,6 +87,7 @@ export function NewJobPage({ role = "admin", copyFrom = "", onSignedOut }) {
   const [harness, setHarness] = useState("");
   const [model, setModel] = useState("");
   const [runsOn, setRunsOn] = useState("");
+  const [dependsOn, setDependsOn] = useState("");
   const [prompt, setPrompt] = useState("");
   const [loadError, setLoadError] = useState("");
   const [retrying, setRetrying] = useState(false);
@@ -117,8 +118,15 @@ export function NewJobPage({ role = "admin", copyFrom = "", onSignedOut }) {
         if (failure instanceof SignedOutError) throw failure;
         return { loaded: false, runners: [] };
       });
+    // A missing job list only empties the Depends on picker; the form still works.
+    const loadJobs = api("/machinist/jobs")
+      .then(reply => ({ loaded: true, jobs: Array.isArray(reply?.jobs) ? reply.jobs : [] }))
+      .catch(failure => {
+        if (failure instanceof SignedOutError) throw failure;
+        return { loaded: false, jobs: [] };
+      });
     try {
-      const [pipelinesRes, repositories, runners, copy] = await Promise.all([api("/api/v1/pipelines"), api("/api/v1/repositories"), loadRunners, loadCopy()]);
+      const [pipelinesRes, repositories, runners, jobs, copy] = await Promise.all([api("/api/v1/pipelines"), api("/api/v1/repositories"), loadRunners, loadJobs, loadCopy()]);
       if (!mounted.current || seq !== loadSeq.current) return;
       const pipelineList = pipelinesRes.pipelines || pipelinesRes.presets || [];
       const ticket = copy?.ticket || null;
@@ -130,6 +138,7 @@ export function NewJobPage({ role = "admin", copyFrom = "", onSignedOut }) {
         repositories: repositories.repositories,
         runners: runners.runners,
         runnersLoaded: runners.loaded,
+        dependencies: jobs.jobs,
       });
       setPipeline(firstPipeline);
       setInputs(initialInputValues(firstPipelineObj, ticket?.vars || null));
@@ -168,6 +177,7 @@ export function NewJobPage({ role = "admin", copyFrom = "", onSignedOut }) {
   const declaredInputs = pipelineInputs(chosen);
   const onlineHarnesses = onlineHarnessSet(options?.runners);
   const availableLabels = runnerLabels(options?.runners);
+  const dependencies = dependencyOptions(options?.dependencies);
 
   function changePipeline(next) {
     setPipeline(next);
@@ -191,11 +201,12 @@ export function NewJobPage({ role = "admin", copyFrom = "", onSignedOut }) {
     if (harness.trim()) fields.harness = harness.trim();
     if (model.trim()) fields.model = model.trim();
     fields.runs_on = runsOn;
+    fields.depends_on = dependsOn;
     lastKey.current = keyFor(lastKey.current, fields);
     try {
       const job = await api("/machinist/run", {
         method: "POST",
-        body: runRequest({ key: lastKey.current.key, pipeline, repo, baseBranch, prompt, inputs, pipelineInputs: declaredInputs, harness, model, runsOn }),
+        body: runRequest({ key: lastKey.current.key, pipeline, repo, baseBranch, prompt, inputs, pipelineInputs: declaredInputs, harness, model, runsOn, dependsOn }),
       });
       if (mounted.current) window.location.hash = jobHref(job.id);
     } catch (failure) {
@@ -291,6 +302,14 @@ export function NewJobPage({ role = "admin", copyFrom = "", onSignedOut }) {
         {availableLabels.length > 0 && <div className="runner-labels" aria-label="Labels advertised by runners">
           {availableLabels.map(label => <span key={label} className="runner-label">{label}</span>)}
         </div>}
+      </div>
+      <div>
+        <label className="field-label" htmlFor="new-job-depends-on">Depends on <span className="field-optional">(optional)</span></label>
+        <Select id="new-job-depends-on" value={dependsOn} onChange={setDependsOn} onKeyDown={submitOnShortcut} disabled={pending}>
+          <option value="">No dependency</option>
+          {dependencies.map(job => <option key={job.id} value={job.id}>{job.label}</option>)}
+        </Select>
+        <p className="field-hint">The job stays queued until the job it waits for is done and its pull request is merged.</p>
       </div>
       <div className="new-job-fields-row">
         <div>
