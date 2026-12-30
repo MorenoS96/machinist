@@ -1,5 +1,6 @@
 import { harnessLabel } from "./agents.js";
 import { automationHarnesses } from "./automations.js";
+import { stateLabels } from "./jobs.js";
 
 export const supportedHarnesses = automationHarnesses;
 
@@ -46,6 +47,11 @@ function normalizedKeyFields(body) {
       if (labels.length > 0) normalized[name] = labels;
       continue;
     }
+    if (name === "depends_on") {
+      const dependency = String(value ?? "").trim();
+      if (dependency) normalized[name] = dependency;
+      continue;
+    }
     normalized[name] = value;
   }
   return normalized;
@@ -71,6 +77,16 @@ function normalizeLabels(value) {
 // runnerLabels are the labels the given runners advertise, without repeats.
 export function runnerLabels(runners = []) {
   return normalizeLabels((runners || []).flatMap(runner => runner?.labels || []));
+}
+
+// dependencyOptions are the jobs a new job can still wait for, as picker
+// options, in the order the jobs payload lists them (newest first). A wait is
+// only real while the dependency has not landed: it is still working, queued or
+// gated, or it is done with a pull request that has not merged.
+export function dependencyOptions(jobs = []) {
+  return (jobs || [])
+    .filter(job => job?.id && (job.state === "queued" || job.state === "running" || job.state === "waiting" || (job.state === "done" && job.pr_state === "open")))
+    .map(job => ({ id: job.id, label: `${job.title || job.id} · ${stateLabels[job.state]}` }));
 }
 
 // pipelineInputs returns a pipeline's declared inputs in alphabetical order.
@@ -102,7 +118,7 @@ export function initialInputValues(pipeline, saved = null) {
 }
 
 // runRequest is the body of POST /machinist/run for what the form holds.
-export function runRequest({ key, pipeline, preset, repo, baseBranch = "", base_branch = "", prompt, inputs, pipelineInputs: declared, presetInputs: legacyDeclared, harness = "", model = "", runsOn }) {
+export function runRequest({ key, pipeline, preset, repo, baseBranch = "", base_branch = "", prompt, inputs, pipelineInputs: declared, presetInputs: legacyDeclared, harness = "", model = "", runsOn, dependsOn }) {
   const selectedPipeline = pipeline ?? preset;
   const declaredInputs = declared ?? legacyDeclared;
   const vars = { repo };
@@ -121,10 +137,12 @@ export function runRequest({ key, pipeline, preset, repo, baseBranch = "", base_
   const trimmedHarness = String(harness ?? "").trim();
   const trimmedModel = String(model ?? "").trim();
   const labels = normalizeLabels(runsOn);
+  const dependency = String(dependsOn ?? "").trim();
   if (trimmedBaseBranch) body.base_branch = trimmedBaseBranch;
   if (trimmedHarness) body.harness = trimmedHarness;
   if (trimmedModel) body.model = trimmedModel;
   if (labels.length > 0) body.runs_on = labels;
+  if (dependency) body.depends_on = dependency;
   return body;
 }
 
