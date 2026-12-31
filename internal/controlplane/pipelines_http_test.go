@@ -5,7 +5,11 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
+
+	"github.com/owainlewis/machinist/internal/factory"
+	"go.yaml.in/yaml/v3"
 )
 
 func getPipelineSource(t *testing.T, rf *reloadFixture, name string) map[string]any {
@@ -127,6 +131,164 @@ func TestPipelineSourceRoundTrip(t *testing.T) {
 	}
 	if _, err := os.Stat(path); !os.IsNotExist(err) {
 		t.Fatalf("pipeline file still exists: %v", err)
+	}
+}
+
+// pipelineContent is a pipeline file with an optional pull_request key.
+func pipelineContent(name string, pullRequest string) string {
+	content := "description: " + name + " pipeline.\n"
+	if pullRequest != "" {
+		content += "pull_request: " + pullRequest + "\n"
+	}
+	return content + "steps:\n  - name: work\n    run: echo work\n"
+}
+
+func TestPipelineSourcePreservesPullRequest(t *testing.T) {
+	rf := newReloadFixture(t)
+	readFile := func(name string) string {
+		body, err := os.ReadFile(filepath.Join(rf.factoryDir, "pipelines", name+".yaml"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(body)
+	}
+
+	t.Run("GET reports pull_request false", func(t *testing.T) {
+		writeFile(t, filepath.Join(rf.factoryDir, "pipelines", "no-pr.yaml"), pipelineContent("no-pr", "false"))
+		source := getPipelineSource(t, rf, "no-pr")
+		pipeline, ok := source["pipeline"].(map[string]any)
+		if !ok {
+			t.Fatalf("no-pr source = %+v", source)
+		}
+		if pipeline["pull_request"] != false {
+			t.Fatalf("pull_request = %v, want false (pipeline = %+v)", pipeline["pull_request"], pipeline)
+		}
+	})
+
+	t.Run("PUT keeps pull_request false on disk", func(t *testing.T) {
+		writeFile(t, filepath.Join(rf.factoryDir, "pipelines", "no-pr.yaml"), pipelineContent("no-pr", "false"))
+		source := getPipelineSource(t, rf, "no-pr")
+		resp, body := rf.call(t, http.MethodPut, "/api/v1/pipelines/no-pr", rf.token, map[string]any{"pipeline": source["pipeline"]})
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("PUT no-pr status = %d: %s", resp.StatusCode, body)
+		}
+		if !strings.Contains(readFile("no-pr"), "pull_request: false") {
+			t.Fatalf("no-pr.yaml after PUT = %q", readFile("no-pr"))
+		}
+		// writePipelineFile live-reloads, so a dropped key would show up here.
+		loaded, err := factory.Load(rf.factoryDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		preset, ok := loaded.Presets["no-pr"]
+		if !ok {
+			t.Fatal("no-pr missing from the loaded factory")
+		}
+		if !preset.NoPullRequest {
+			t.Fatalf("no-pr NoPullRequest = false after round trip")
+		}
+	})
+
+	t.Run("pull_request true survives the round trip", func(t *testing.T) {
+		writeFile(t, filepath.Join(rf.factoryDir, "pipelines", "pr.yaml"), pipelineContent("pr", "true"))
+		source := getPipelineSource(t, rf, "pr")
+		pipeline := source["pipeline"].(map[string]any)
+		if pipeline["pull_request"] != true {
+			t.Fatalf("pull_request = %v, want true", pipeline["pull_request"])
+		}
+		resp, body := rf.call(t, http.MethodPut, "/api/v1/pipelines/pr", rf.token, map[string]any{"pipeline": pipeline})
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("PUT pr status = %d: %s", resp.StatusCode, body)
+		}
+		if !strings.Contains(readFile("pr"), "pull_request: true") {
+			t.Fatalf("pr.yaml after PUT = %q", readFile("pr"))
+		}
+	})
+
+	t.Run("a pipeline without pull_request gains none", func(t *testing.T) {
+		writeFile(t, filepath.Join(rf.factoryDir, "pipelines", "plain.yaml"), pipelineContent("plain", ""))
+		source := getPipelineSource(t, rf, "plain")
+		resp, body := rf.call(t, http.MethodPut, "/api/v1/pipelines/plain", rf.token, map[string]any{"pipeline": source["pipeline"]})
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("PUT plain status = %d: %s", resp.StatusCode, body)
+		}
+		if strings.Contains(readFile("plain"), "pull_request") {
+			t.Fatalf("plain.yaml gained a pull_request key: %q", readFile("plain"))
+		}
+	})
+
+	t.Run("POST writes pull_request into the new file", func(t *testing.T) {
+		resp, body := rf.call(t, http.MethodPost, "/api/v1/pipelines", rf.token, map[string]any{
+			"name": "posted-no-pr",
+			"pipeline": map[string]any{
+				"description":  "Posted without a pull request.",
+				"pull_request": false,
+				"steps":        []any{map[string]any{"name": "work", "run": "echo work"}},
+			},
+		})
+		if resp.StatusCode != http.StatusCreated {
+			t.Fatalf("POST status = %d: %s", resp.StatusCode, body)
+		}
+		if !strings.Contains(readFile("posted-no-pr"), "pull_request: false") {
+			t.Fatalf("posted-no-pr.yaml = %q", readFile("posted-no-pr"))
+		}
+	})
+}
+
+// TestPipelineSourceRoundTripKeepsEveryFactoryKey guards the invariant that
+// pipelineSource covers every key the factory parser accepts.
+func TestPipelineSourceRoundTripKeepsEveryFactoryKey(t *testing.T) {
+	rf := newReloadFixture(t)
+	const name = "all-keys"
+	writeFile(t, filepath.Join(rf.factoryDir, "pipelines", name+".yaml"), `description: Every key the factory accepts.
+timeout: 30m
+harness: claude
+model: sonnet
+runs_on:
+  - gpu
+inputs:
+  branch:
+    description: Branch to work on.
+    default: main
+on_merge:
+  - preset: legacy
+pull_request: false
+steps:
+  - name: work
+    run: echo work
+    timeout: 5m
+    idle_timeout: 2m
+`)
+	source := getPipelineSource(t, rf, name)
+	resp, body := rf.call(t, http.MethodPut, "/api/v1/pipelines/"+name, rf.token, map[string]any{"pipeline": source["pipeline"]})
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("PUT %s status = %d: %s", name, resp.StatusCode, body)
+	}
+	disk, err := os.ReadFile(filepath.Join(rf.factoryDir, "pipelines", name+".yaml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var written map[string]any
+	if err := yaml.Unmarshal(disk, &written); err != nil {
+		t.Fatal(err)
+	}
+	for _, key := range []string{"description", "timeout", "harness", "model", "runs_on", "inputs", "on_merge", "pull_request", "steps"} {
+		if _, ok := written[key]; !ok {
+			t.Fatalf("%s dropped by the round trip: %q", key, disk)
+		}
+	}
+	steps, ok := written["steps"].([]any)
+	if !ok || len(steps) != 1 {
+		t.Fatalf("steps = %v", written["steps"])
+	}
+	step, ok := steps[0].(map[string]any)
+	if !ok {
+		t.Fatalf("step = %v", steps[0])
+	}
+	for _, key := range []string{"name", "run", "timeout", "idle_timeout"} {
+		if _, ok := step[key]; !ok {
+			t.Fatalf("step %s dropped by the round trip: %q", key, disk)
+		}
 	}
 }
 
