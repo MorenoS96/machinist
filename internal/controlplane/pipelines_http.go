@@ -14,7 +14,8 @@ import (
 
 // The Pipelines tab edits pipeline files on disk. A pipelineSource covers
 // every key the factory parser accepts, so a decode-encode round trip through
-// it cannot drop a field: the factory itself rejects unknown keys.
+// it cannot drop a field: the factory itself rejects unknown keys. PullRequest
+// is a *bool because omitempty on a plain bool would drop pull_request: false.
 type pipelineSource struct {
 	Description string                         `yaml:"description,omitempty" json:"description,omitempty"`
 	Extends     string                         `yaml:"extends,omitempty" json:"extends,omitempty"`
@@ -24,6 +25,7 @@ type pipelineSource struct {
 	RunsOn      []string                       `yaml:"runs_on,omitempty" json:"runs_on,omitempty"`
 	Inputs      map[string]pipelineSourceInput `yaml:"inputs,omitempty" json:"inputs,omitempty"`
 	OnMerge     []pipelineSourceTrigger        `yaml:"on_merge,omitempty" json:"on_merge,omitempty"`
+	PullRequest *bool                          `yaml:"pull_request,omitempty" json:"pull_request,omitempty"`
 	Steps       []pipelineSourceStep           `yaml:"steps" json:"steps"`
 }
 

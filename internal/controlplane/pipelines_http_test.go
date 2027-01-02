@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -127,6 +128,138 @@ func TestPipelineSourceRoundTrip(t *testing.T) {
 	}
 	if _, err := os.Stat(path); !os.IsNotExist(err) {
 		t.Fatalf("pipeline file still exists: %v", err)
+	}
+}
+
+// TestPipelineSourcePullRequestRoundTrip keeps the "covers every key" claim in
+// pipelines_http.go honest: pull_request is the setting that decides whether a
+// run ends in a pull request, so create -> read -> save must not drop it.
+func TestPipelineSourcePullRequestRoundTrip(t *testing.T) {
+	rf := newReloadFixture(t)
+
+	source := func(name string) map[string]any {
+		t.Helper()
+		payload := getPipelineSource(t, rf, name)
+		pipeline, ok := payload["pipeline"].(map[string]any)
+		if !ok {
+			t.Fatalf("%s source pipeline = %+v", name, payload)
+		}
+		return pipeline
+	}
+
+	disk := func(name string) string {
+		t.Helper()
+		path := pipelineFile(rf.factoryDir, name)
+		if path == "" {
+			t.Fatalf("pipeline %q has no file on disk", name)
+		}
+		body, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(body)
+	}
+
+	noPullRequest := func(name string) bool {
+		t.Helper()
+		preset, ok := rf.server.state().factory.Pipeline(name)
+		if !ok {
+			t.Fatalf("pipeline %q is not loaded", name)
+		}
+		return preset.NoPullRequest
+	}
+
+	declares := func(name string, want bool) {
+		t.Helper()
+		if got := noPullRequest(name); got != want {
+			t.Fatalf("%s NoPullRequest = %v, want %v", name, got, want)
+		}
+		line := "pull_request: false"
+		if !want {
+			line = "pull_request"
+		}
+		if strings.Contains(disk(name), line) != want {
+			t.Fatalf("%s.yaml does not say %s:\n%s", name, line, disk(name))
+		}
+	}
+
+	// Creating a pipeline with pull_request: false writes the line and the
+	// loaded pipeline knows it opens no pull request (create live-reloads).
+	resp, body := rf.call(t, http.MethodPost, "/api/v1/pipelines", rf.token, map[string]any{
+		"name": "branch-only",
+		"pipeline": map[string]any{
+			"description":  "Branch-only pipeline.",
+			"pull_request": false,
+			"steps":        []map[string]any{{"name": "work", "run": "echo hi"}},
+		},
+	})
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("POST /api/v1/pipelines status = %d: %s", resp.StatusCode, body)
+	}
+	declares("branch-only", true)
+	if got := source("branch-only")["pull_request"]; got != false {
+		t.Fatalf("GET source pull_request = %v, want false", got)
+	}
+
+	// Saving the source object back unchanged is the regression this tests.
+	resp, body = rf.call(t, http.MethodPut, "/api/v1/pipelines/branch-only", rf.token, map[string]any{
+		"name":     "branch-only",
+		"pipeline": source("branch-only"),
+	})
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("PUT branch-only status = %d: %s", resp.StatusCode, body)
+	}
+	declares("branch-only", true)
+
+	// An explicit true survives as pull_request: true, not as a dropped key.
+	resp, body = rf.call(t, http.MethodPut, "/api/v1/pipelines/branch-only", rf.token, map[string]any{
+		"name": "branch-only",
+		"pipeline": map[string]any{
+			"description":  "Branch-only pipeline.",
+			"pull_request": true,
+			"steps":        []map[string]any{{"name": "work", "run": "echo hi"}},
+		},
+	})
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("PUT pull_request true status = %d: %s", resp.StatusCode, body)
+	}
+	if !strings.Contains(disk("branch-only"), "pull_request: true") {
+		t.Fatalf("pull_request: true was not preserved:\n%s", disk("branch-only"))
+	}
+	if noPullRequest("branch-only") {
+		t.Fatalf("branch-only NoPullRequest = true after pull_request: true")
+	}
+
+	// A pipeline with no pull_request key round-trips without gaining one.
+	resp, body = rf.call(t, http.MethodPut, "/api/v1/pipelines/legacy", rf.token, map[string]any{
+		"name":     "legacy",
+		"pipeline": source("legacy"),
+	})
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("PUT legacy status = %d: %s", resp.StatusCode, body)
+	}
+	declares("legacy", false)
+
+	// extends and pull_request survive together.
+	writeFile(t, filepath.Join(rf.factoryDir, "pipelines", "branch-legacy.yaml"),
+		"description: Branch-only legacy extension.\nextends: legacy\npull_request: false\nsteps:\n  - name: extra\n    run: echo extra\n")
+	if status, _, errMsg := rf.postReload(t, rf.token); status != http.StatusOK {
+		t.Fatalf("reload status = %d: %s", status, errMsg)
+	}
+	extends := source("branch-legacy")
+	if extends["extends"] != "legacy" || extends["pull_request"] != false {
+		t.Fatalf("branch-legacy source = %+v", extends)
+	}
+	resp, body = rf.call(t, http.MethodPut, "/api/v1/pipelines/branch-legacy", rf.token, map[string]any{
+		"name":     "branch-legacy",
+		"pipeline": extends,
+	})
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("PUT branch-legacy status = %d: %s", resp.StatusCode, body)
+	}
+	declares("branch-legacy", true)
+	if got := source("branch-legacy")["extends"]; got != "legacy" {
+		t.Fatalf("branch-legacy extends = %v after round trip", got)
 	}
 }
 
