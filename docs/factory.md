@@ -57,6 +57,7 @@ the same steps in the same order. `default_pipeline` in `config.yaml` (or its le
 description: Clone the repository, run Claude Code on the prompt and open one pull request.
 timeout: 60m          # all steps together; optional
 runs_on: [macos]      # optional; require runner labels (omit to match any runner)
+# pull_request: false # optional; for jobs that land on a branch, not a pull request
 
 steps:
   - name: checkout
@@ -73,6 +74,16 @@ steps:
 
 `description` is required: one sentence on what a job on this pipeline does. The New job form
 shows it, with the steps, under the pipeline picker.
+
+`pull_request` is an optional pipeline-level setting, like `timeout`. A job is expected to end in
+a pull request unless the pipeline says otherwise: `pull_request: false` means a job on this
+pipeline opens none, so a run that reports `no_change` with no pull request attached ends `done`
+instead of `failed` — `result.md` is the deliverable and the job goes back to the person who filed
+it. Use it for work that lands somewhere other than a pull request: a branch a person turns into a
+pull request themselves, or no repository change at all, such as triage or research jobs that only
+write `result.md` (see [Failure fixer](designs/failure-fixer.md)). Omitting the key, or writing
+`pull_request: true`, keeps the pull-request expectation. `extends` inherits it, and a child
+pipeline that sets `pull_request` overrides the pipeline it extends.
 
 A step has one of `run`, `agent`, `gate`, or `trigger`. `run` is shell; use `run: |` for more
 than one line. `agent` names a file in `agents/`, and the step runs `machinist agent <name>`.

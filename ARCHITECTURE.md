@@ -109,7 +109,9 @@ checkpoint when one was saved. If a gate
 is reached, the job enters `waiting`. Otherwise the report is `no_change`, with `result.md` as
 its summary. After a completed run, the control plane checks the branch for a pull request: an
 open pull request puts the job in `pr_ready`, and a merged one puts it in `done` (and fires any
-`on_merge` triggers).
+`on_merge` triggers). A pipeline that declares `pull_request: false` is not expected to open one,
+so a `no_change` run with no pull request ends `done` rather than `failed`; the job is judged by
+its `result.md` and handed back to whoever filed it.
 
 `github.auto_merge` reaches every step as `MACHINIST_AUTO_MERGE`. The default pipeline ends with
 `merge-gate` and `machinist merge --without-review --require-gate` (`internal/ship`). That step posts the merge

@@ -68,8 +68,8 @@ MCP   get_job
 - **The new-job web form.** It does not send `runs_on` or `depends_on` at all (no such field in
   `internal/controlplane/web/src/new-job.js`), so jobs created from the UI cannot express them.
   That is a separate parity gap, not loop-shape work.
-- **The undocumented `pull_request:` pipeline key** (`internal/factory/factory.go:959`) — not
-  mentioned in `docs/factory.md`; documenting it is a different ticket.
+- **The `pull_request:` pipeline key** (`internal/factory/factory.go:959`) — now documented in
+  `docs/factory.md` and planned in [pipelines-pull-request-parity](pipelines-pull-request-parity.md).
 - **The factory's 1 MiB per-file cap** (`maxFileBytes`, `internal/factory/factory.go:27`, enforced
   at `factory.go:1837`) — undocumented; out of scope here.
 - **`github_cache` generation and expiry tests.** `internal/controlplane/github_cache.go` is only
