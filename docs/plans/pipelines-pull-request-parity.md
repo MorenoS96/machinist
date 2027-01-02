@@ -5,7 +5,7 @@
 A pipeline may declare `pull_request: false`. The factory parses it
 (`internal/factory/factory.go:959`), the engine honours it (`expectsPullRequest`,
 `internal/engine/engine.go:1363-1372`, and the `OutcomeNoChange` branch of `decide`,
-`internal/engine/engine.go:1441-1464`), so a run that reports `no_change` with no pull
+`internal/engine/engine.go:1438-1469`), so a run that reports `no_change` with no pull
 request ends `done` instead of `failed`. But the Pipelines API — `GET
 /api/v1/pipelines/{name}/source`, `POST /api/v1/pipelines`, `PUT /api/v1/pipelines/{name}`,
 which is what the web **Pipelines** tab reads and saves — has no `pull_request` field in its
@@ -13,13 +13,13 @@ which is what the web **Pipelines** tab reads and saves — has no `pull_request
 comment above that struct claims "a pipelineSource covers every key the factory parser
 accepts". It is the only factory key missing. So opening a pipeline in the UI and saving it
 back deletes the declaration and silently changes the job's success rule from `done` to
-`failed`; the key is also undocumented in `docs/factory.md` even though
+`failed`; the key was undocumented in `docs/factory.md` even though
 `docs/designs/failure-fixer.md` builds a pipeline on it. This is the smallest unfinished item
-the repo itself names: `docs/plans/mcp-loop-steps-parity.md` §"Out of scope" defers exactly
+the repo itself names: `docs/plans/mcp-loop-steps-parity.md` §"Out of scope" deferred exactly
 "the undocumented `pull_request:` pipeline key (`internal/factory/factory.go:959`) —
 documenting it is a different ticket", and `VISION.md` §"Next" says "Nothing queued".
 
-## Reproduction (real output, re-run on this checkout)
+## Reproduction (real output, not inference)
 
 Run in a throwaway copy of this checkout with the repo fixture (`newReloadFixture` from
 `internal/controlplane/reload_test.go`, `rf.call`, `rf.postReload`) and a file
@@ -48,33 +48,55 @@ back unchanged), so the fix must not write a spurious `pull_request: true` line.
 
 ## Design decisions
 
-- **`*bool`, not `bool`.** Resolved (auto): use
+- **The seam is `internal/controlplane/pipelines_http.go`.** Only GET carries a `/source` suffix:
+  `GET /api/v1/pipelines/{name}/source`, `POST /api/v1/pipelines`, `PUT /api/v1/pipelines/{name}`
+  (`internal/controlplane/server.go:648-654`). PUT bodies are the same object GET returns.
+- **`*bool`, not `bool`.** Use
   `PullRequest *bool `yaml:"pull_request,omitempty" json:"pull_request,omitempty"``. With a
   plain `bool`, `omitempty` drops the only interesting value (`false`) from both the JSON
   response and the written YAML. `*bool` distinguishes "absent" from "explicitly false", which
   is how the factory already models it (`PullRequest *bool`, `factory.go:959`).
-- **Round-trip fidelity beats tidiness.** Resolved (auto): do not normalise. An explicit
+- **Round-trip fidelity beats tidiness.** Do not normalise. An explicit
   `pull_request: true` is written back as `true`; the factory treats `true` and absent
   identically (`NoPullRequest: done.pullRequest != nil && !*done.pullRequest`,
   `factory.go:1522`), so nothing is lost and the file keeps what the user wrote.
-- **No frontend change.** Resolved (auto): server-side only.
+- **No frontend change.** Server-side only.
   `internal/controlplane/web/src/pipelines-page.jsx` stores the whole `payload.pipeline` as
   `doc` and PUTs it back verbatim (only `steps` is rewritten), so the UI preserves the field as
   soon as the server returns it. A toggle in the Pipelines tab is a separate ticket, and
   touching the JS would require rebuilding the tracked `web/dist` bundle that CI checks for
   freshness.
-- **Do not make the API reject unknown keys.** Resolved (auto): out of scope. The API ignores
-  them today (verified: `bogus_key` → 200 and dropped). The invariant the code comment states
-  is that `pipelineSource` *covers* every factory key; this ticket makes that true. Strict
-  decoding would break existing clients for no user benefit.
-- **`GET /api/v1/pipelines` (presetView) and MCP stay as they are.** Resolved (auto): out of
-  scope. `presetView` (`internal/controlplane/tickets_http.go:1356`) is a display list, not the
-  editable document; the MCP tools do not expose pipeline sources.
-- **No new design spec.** Resolved (auto): AGENTS.md reserves `docs/designs/` for multi-ticket
+- **No new design spec.** AGENTS.md reserves `docs/designs/` for multi-ticket
   or architectural work; this ticket completes behaviour that already exists and ships one plan
   file in `docs/plans/`, the repo's pattern for a single-ticket plan.
-- **Split along a real seam.** Resolved (auto): the Go change and the docs change touch disjoint
+- **Split along a real seam.** The Go change and the docs change touch disjoint
   files and pin the same wording in both prompts, so they run in parallel with no dependency.
+
+## Out of scope
+
+- **A toggle in the web Pipelines tab.** The tab stores the source object it read and PUTs it back
+  (`internal/controlplane/web/src/pipelines-page.jsx`), so the field survives a save without any UI
+  change. A control for it would need a rebuilt `internal/controlplane/web/dist` bundle, which CI
+  checks for freshness.
+- **`GET /api/v1/pipelines` and MCP.** `presetView` (`internal/controlplane/tickets_http.go:1356`)
+  is a display list, not the editable document, and the MCP tools do not expose pipeline sources.
+- **Rejecting unknown pipeline keys.** The API ignores them today (verified: `bogus_key` → 200 and
+  dropped). The invariant the code comment states is that `pipelineSource` *covers* every factory
+  key; this ticket makes that true. Strict decoding would break existing clients for no user
+  benefit.
+- **The factory's 1 MiB per-file cap** (`maxFileBytes`, `internal/factory/factory.go:27`, enforced
+  at `factory.go:1837`) and the `github_cache` generation and expiry tests stay untouched.
+
+## Resolved (auto)
+
+- Should an absent `pull_request` be written back as `pull_request: true`? **No** — the factory
+  treats `true` and absent identically (`factory.go:1522`), and a spurious line would change files
+  that round-trip cleanly today.
+- Should the API reject a pipeline file with a key it does not model? **No** — see Out of scope.
+- Is the UI in scope? **No** — the Pipelines tab already preserves the field once the server returns
+  it.
+- Does this need a design spec? **No** — see Design decisions; one plan file is the pattern for a
+  single-ticket change.
 
 ## Subtasks
 
